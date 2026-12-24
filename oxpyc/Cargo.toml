@@ -1,0 +1,15 @@
+[package]
+name = "oxpyc"
+version = "0.1.0"
+edition = "2024"
+description = "Stage-1 Oxpy (.oxp) compiler with zero external dependencies"
+
+[[bin]]
+name = "oxpy"
+path = "src/main.rs"
+
+[[test]]
+name = "compiler_tests"
+path = "../tests/compiler_tests.rs"
+
+# Stage-1 constraint: zero external dependencies (std only).

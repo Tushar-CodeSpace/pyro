@@ -1,0 +1,270 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn oxpy_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_oxpy"))
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("oxpyc must live inside repo root")
+        .to_path_buf()
+}
+
+fn temp_oxp_file(name: &str, contents: &str) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("oxpy_test_{}_{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    let path = dir.join(name);
+    fs::write(&path, contents).expect("write temp oxp file");
+    path
+}
+
+fn run_oxpy(args: &[&str]) -> Output {
+    Command::new(oxpy_bin())
+        .current_dir(repo_root())
+        .args(args)
+        .output()
+        .expect("execute oxpy")
+}
+
+#[test]
+fn rejects_all_forbidden_dynamic_builtins() {
+    let forbidden = [
+        "eval", "exec", "getattr", "setattr", "delattr", "globals", "locals",
+    ];
+    for name in forbidden {
+        let src = format!(
+            "def main():\n    x = {name}(\"1 + 1\")\n    print(x)\n"
+        );
+        let file = temp_oxp_file(&format!("forbid_{name}.oxp"), &src);
+        let out = run_oxpy(&["check", file.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "expected '{name}' to be rejected, but check succeeded"
+        );
+        assert!(
+            stderr.contains("RES001") && stderr.contains(name),
+            "expected RES001 diagnostic mentioning '{name}', got:\n{stderr}"
+        );
+        let _ = fs::remove_dir_all(file.parent().unwrap());
+    }
+}
+
+#[test]
+fn runs_hello_frame_and_traits_examples() {
+    for rel in [
+        "examples/hello.oxp",
+        "examples/frame.oxp",
+        "examples/traits.oxp",
+    ] {
+        let out = run_oxpy(&["run", rel]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "example {rel} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(!stdout.trim().is_empty(), "expected output from {rel}");
+    }
+}
+
+#[test]
+fn infers_mutability_for_implicit_bindings() {
+    let src = "\
+def main():
+    total = 0
+    total += 20
+    total += 22
+    items: List[int] = Vec.new()
+    items.append(total)
+    print(items[0])
+";
+    let file = temp_oxp_file("infer_mut.oxp", src);
+    let out = run_oxpy(&["run", file.to_str().unwrap()]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "expected success, got:\n{stderr}");
+    assert_eq!(stdout.trim(), "42");
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn remaps_rustc_e0308_type_mismatch_without_leaking_rs_path() {
+    let src = "\
+def main():
+    x: int = \"not-an-int\"
+    print(x)
+";
+    let file = temp_oxp_file("e0308.oxp", src);
+    let out = run_oxpy(&["check", file.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("E0308"), "expected E0308, got:\n{stderr}");
+    assert!(
+        stderr.contains("e0308.oxp:2:"),
+        "expected remapped `.oxp` line 2, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("oxpy_gen_") && !stderr.contains(".oxp.rs"),
+        "leaked generated Rust path in diagnostic:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn remaps_rustc_e0384_immutable_explicit_let() {
+    let src = "\
+def main():
+    let x: int = 1
+    x = 2
+    print(x)
+";
+    let file = temp_oxp_file("e0384.oxp", src);
+    let out = run_oxpy(&["check", file.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("E0384"), "expected E0384, got:\n{stderr}");
+    assert!(stderr.contains("e0384.oxp:"), "expected `.oxp` path, got:\n{stderr}");
+    assert!(!stderr.contains("oxpy_gen_"));
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn remaps_rustc_e0382_use_after_move_without_silent_clone() {
+    let src = "\
+def consume(value: str):
+    print(value)
+
+def main():
+    buf = String(\"large-buffer\")
+    consume(buf)
+    consume(buf)
+";
+    let file = temp_oxp_file("e0382.oxp", src);
+    let out = run_oxpy(&["check", file.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("E0382"), "expected E0382, got:\n{stderr}");
+    assert!(stderr.contains("e0382.oxp:"), "expected `.oxp` path, got:\n{stderr}");
+    assert!(!stderr.contains("oxpy_gen_"));
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn remaps_rustc_e0004_non_exhaustive_match() {
+    let src = "\
+enum Mode:
+    Fast
+    Safe
+
+def main():
+    m = Mode.Fast
+    match m:
+        case Mode.Fast:
+            print(\"fast\")
+";
+    let file = temp_oxp_file("e0004.oxp", src);
+    let out = run_oxpy(&["check", file.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("E0004"), "expected E0004, got:\n{stderr}");
+    assert!(stderr.contains("e0004.oxp:"), "expected `.oxp` path, got:\n{stderr}");
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn remaps_rustc_e0596_e0499_e0502() {
+    // E0596: mutating method on explicit immutable `let` binding
+    let e0596_src = "\
+def main():
+    let items: List[int] = Vec.new()
+    items.append(1)
+";
+    let f1 = temp_oxp_file("e0596.oxp", e0596_src);
+    let o1 = run_oxpy(&["check", f1.to_str().unwrap()]);
+    let s1 = String::from_utf8_lossy(&o1.stderr);
+    assert!(!o1.status.success() && s1.contains("E0596"), "got:\n{s1}");
+    let _ = fs::remove_dir_all(f1.parent().unwrap());
+
+    // E0499: two simultaneous mutable borrows
+    let e0499_src = "\
+def main():
+    let mut x: int = 1
+    r1 = &mut x
+    r2 = &mut x
+    print(r1, r2)
+";
+    let f2 = temp_oxp_file("e0499.oxp", e0499_src);
+    let o2 = run_oxpy(&["check", f2.to_str().unwrap()]);
+    let s2 = String::from_utf8_lossy(&o2.stderr);
+    assert!(!o2.status.success() && s2.contains("E0499"), "got:\n{s2}");
+    let _ = fs::remove_dir_all(f2.parent().unwrap());
+
+    // E0502: mutable borrow while immutable borrow active
+    let e0502_src = "\
+def main():
+    let mut x: int = 1
+    r1 = &x
+    r2 = &mut x
+    print(r1, r2)
+";
+    let f3 = temp_oxp_file("e0502.oxp", e0502_src);
+    let o3 = run_oxpy(&["check", f3.to_str().unwrap()]);
+    let s3 = String::from_utf8_lossy(&o3.stderr);
+    assert!(!o3.status.success() && s3.contains("E0502"), "got:\n{s3}");
+    let _ = fs::remove_dir_all(f3.parent().unwrap());
+}
+
+#[test]
+fn remaps_dead_code_warning_to_oxp_path() {
+    let src = "\
+def never_called() -> int:
+    return 99
+
+def main():
+    print(\"ok\")
+";
+    let file = temp_oxp_file("dead.oxp", src);
+    let out = run_oxpy(&["check", file.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "expected check success, got:\n{stderr}");
+    assert!(
+        stderr.contains("dead_code") && stderr.contains("dead.oxp:"),
+        "expected dead_code warning remapped to dead.oxp, got:\n{stderr}"
+    );
+    assert!(!stderr.contains("oxpy_gen_"));
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn fmt_check_passes_on_examples_and_stdlib() {
+    let out = run_oxpy(&["fmt", "--check", "examples", "stdlib-oxp"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "fmt --check failed:\n{stderr}");
+}
+
+#[test]
+fn emit_rs_and_keep_rs_flags_work() {
+    let src = "def main():\n    print(\"hello\")\n";
+    let file = temp_oxp_file("flags.oxp", src);
+    let out = run_oxpy(&[
+        "build",
+        file.to_str().unwrap(),
+        "--emit-rs",
+        "--keep-rs",
+        "--debug",
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success());
+    assert!(stdout.contains("fn main()"));
+    assert!(file.with_extension("oxp.rs").is_file());
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}

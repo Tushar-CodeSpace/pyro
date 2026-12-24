@@ -1,0 +1,46 @@
+trait Shape:
+    def area(self) -> float
+
+    def name(self) -> str
+
+
+struct Circle:
+    radius: float
+
+
+struct Rect:
+    width: float
+    height: float
+
+
+impl Shape for Circle:
+    def area(self) -> float:
+        return 3.141592653589793 * self.radius * self.radius
+
+    def name(self) -> str:
+        return String("circle")
+
+
+impl Shape for Rect:
+    def area(self) -> float:
+        return self.width * self.height
+
+    def name(self) -> str:
+        return String("rect")
+
+
+def print_summary[T](shape: &T) -> str:
+    let _ = shape
+    return String("summary-ready")
+
+
+def main():
+    c = Circle(radius=3.0)
+    r = Rect(width=4.0, height=5.0)
+    print(f"{c.name()}: area={c.area():.2}")
+    print(f"{r.name()}: area={r.area():.2}")
+    print(print_summary(&c))
+    areas: List[float] = Vec.new()
+    areas.append(c.area())
+    areas.append(r.area())
+    print(f"shape count: {len(areas)}")

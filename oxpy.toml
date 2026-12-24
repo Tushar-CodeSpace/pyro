@@ -1,0 +1,31 @@
+[project]
+name = "oxpy"
+version = "0.1.0"
+edition = "2024"
+extension = "oxp"
+stdlib_path = "stdlib-oxp"
+
+[compiler]
+stage = 1
+backend = "rustc"
+rust_edition = "2024"
+opt_level = "O"
+zero_external_deps = true
+
+[compiler.forbidden_builtins]
+names = ["eval", "exec", "getattr", "setattr", "delattr", "globals", "locals"]
+
+[fmt]
+indent_width = 4
+max_line_length = 100
+trailing_newline = true
+
+[vendor.cpython]
+path = "vendor/cpython"
+ref = "3d3fe01"
+license = "PSF-2.0"
+
+[benchmarks]
+python_bin = "python3"
+warmup_runs = 3
+measured_runs = 20

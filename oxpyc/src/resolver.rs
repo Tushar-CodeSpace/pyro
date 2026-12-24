@@ -1,0 +1,744 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::ast::*;
+use crate::ir::{BindingKey, IrModule, IrProgram};
+use crate::lexer::tokenize;
+use crate::parser::parse;
+use crate::span::{Diagnostic, SourceMap, Span};
+
+/// Built-in dynamic runtime features intentionally rejected by Oxpy.
+pub const FORBIDDEN_BUILTINS: &[&str] = &[
+    "eval",
+    "exec",
+    "getattr",
+    "setattr",
+    "delattr",
+    "globals",
+    "locals",
+];
+
+pub fn resolve_program(
+    entry_path: &Path,
+    entry_src: String,
+    source_map: &mut SourceMap,
+    stdlib_dir: Option<&Path>,
+) -> Result<IrProgram, Vec<Diagnostic>> {
+    let entry_id = source_map.add_file(entry_path.to_path_buf(), entry_src.clone());
+    let mut diagnostics = Vec::new();
+
+    let tokens = match tokenize(entry_id, &entry_src) {
+        Ok(t) => t,
+        Err(d) => return Err(vec![d]),
+    };
+    let program = match parse(tokens) {
+        Ok(p) => p,
+        Err(d) => return Err(vec![d]),
+    };
+
+    let root_name = module_name_from_path(entry_path);
+    let mut root_module =
+        IrModule::from_program(root_name, entry_path.to_path_buf(), entry_id, program);
+
+    let mut imported_modules = Vec::new();
+    let mut loaded_paths = HashSet::new();
+    if let Ok(canon) = fs::canonicalize(entry_path) {
+        loaded_paths.insert(canon);
+    }
+
+    let base_dir = entry_path.parent().unwrap_or_else(|| Path::new("."));
+    load_imports(
+        &root_module.symbols.imports.clone(),
+        base_dir,
+        stdlib_dir,
+        source_map,
+        &mut imported_modules,
+        &mut loaded_paths,
+        &mut diagnostics,
+    );
+
+    // Register imported module symbols so enum paths and mutating methods resolve cleanly.
+    for imp in &root_module.symbols.imports.clone() {
+        if let Some(names) = &imp.names {
+            let mod_name = imp.module.last().cloned().unwrap_or_default();
+            for n in names {
+                let local = n.alias.clone().unwrap_or_else(|| n.name.clone());
+                root_module
+                    .symbols
+                    .imported_names
+                    .insert(local, format!("{mod_name}::{}", n.name));
+            }
+        }
+    }
+
+    for module in &mut imported_modules {
+        resolve_module(module, &mut diagnostics);
+    }
+    resolve_module(&mut root_module, &mut diagnostics);
+
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+
+    Ok(IrProgram {
+        root_module,
+        imported_modules,
+    })
+}
+
+fn load_imports(
+    imports: &[ImportItem],
+    base_dir: &Path,
+    stdlib_dir: Option<&Path>,
+    source_map: &mut SourceMap,
+    loaded: &mut Vec<IrModule>,
+    loaded_paths: &mut HashSet<PathBuf>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for imp in imports {
+        if imp.module.is_empty() {
+            continue;
+        }
+        // Allow Rust std namespace imports directly without looking for an `.oxp` file.
+        if matches!(imp.module[0].as_str(), "std" | "core" | "alloc") {
+            continue;
+        }
+
+        let rel_path = imp.module.join("/") + ".oxp";
+        let mut candidates = vec![base_dir.join(&rel_path)];
+        if let Some(stdlib) = stdlib_dir {
+            candidates.push(stdlib.join(&rel_path));
+            if imp.module[0] == "stdlib" && imp.module.len() > 1 {
+                let stripped = imp.module[1..].join("/") + ".oxp";
+                candidates.push(stdlib.join(stripped));
+            }
+        }
+        // Also probe default sibling `stdlib-oxp/` relative to working dir.
+        candidates.push(PathBuf::from("stdlib-oxp").join(&rel_path));
+
+        let Some(found) = candidates.into_iter().find(|p| p.is_file()) else {
+            // If it isn't a local `.oxp` file, emit a clear module-not-found error.
+            diagnostics.push(
+                Diagnostic::error(
+                    "RES002",
+                    format!("cannot find module '{}'", imp.module.join(".")),
+                    imp.span,
+                )
+                .with_help("ensure the `.oxp` module exists relative to the entry file or in `stdlib-oxp/`"),
+            );
+            continue;
+        };
+
+        let canon = fs::canonicalize(&found).unwrap_or_else(|_| found.clone());
+        if loaded_paths.contains(&canon) {
+            continue;
+        }
+        loaded_paths.insert(canon);
+
+        let src = match fs::read_to_string(&found) {
+            Ok(s) => s,
+            Err(e) => {
+                diagnostics.push(Diagnostic::error(
+                    "RES003",
+                    format!("failed to read module '{}': {e}", found.display()),
+                    imp.span,
+                ));
+                continue;
+            }
+        };
+
+        let file_id = source_map.add_file(found.clone(), src.clone());
+        let tokens = match tokenize(file_id, &src) {
+            Ok(t) => t,
+            Err(d) => {
+                diagnostics.push(d);
+                continue;
+            }
+        };
+        let program = match parse(tokens) {
+            Ok(p) => p,
+            Err(d) => {
+                diagnostics.push(d);
+                continue;
+            }
+        };
+
+        let mod_name = imp.module.last().cloned().unwrap_or_else(|| module_name_from_path(&found));
+        let mod_ir = IrModule::from_program(mod_name, found.clone(), file_id, program);
+        let nested_imports = mod_ir.symbols.imports.clone();
+        let nested_base = found.parent().unwrap_or(base_dir);
+        load_imports(
+            &nested_imports,
+            nested_base,
+            stdlib_dir,
+            source_map,
+            loaded,
+            loaded_paths,
+            diagnostics,
+        );
+        loaded.push(mod_ir);
+    }
+}
+
+fn module_name_from_path(path: &Path) -> String {
+    let raw = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("module");
+    let sanitized: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if sanitized.is_empty() {
+        "module".to_string()
+    } else {
+        sanitized
+    }
+}
+
+pub fn resolve_module(module: &mut IrModule, diagnostics: &mut Vec<Diagnostic>) {
+    let mut seen_types = HashSet::new();
+    let mut seen_fns = HashSet::new();
+
+    for item in &module.items {
+        match item {
+            Item::Struct(s) => {
+                if !seen_types.insert(s.name.clone()) {
+                    diagnostics.push(Diagnostic::error(
+                        "RES004",
+                        format!("duplicate type definition '{}'", s.name),
+                        s.span,
+                    ));
+                }
+                let mut seen_fields = HashSet::new();
+                for field in &s.fields {
+                    if !seen_fields.insert(field.name.clone()) {
+                        diagnostics.push(Diagnostic::error(
+                            "RES005",
+                            format!("duplicate field '{}' in struct '{}'", field.name, s.name),
+                            field.span,
+                        ));
+                    }
+                }
+            }
+            Item::Enum(e) => {
+                if !seen_types.insert(e.name.clone()) {
+                    diagnostics.push(Diagnostic::error(
+                        "RES004",
+                        format!("duplicate type definition '{}'", e.name),
+                        e.span,
+                    ));
+                }
+                let mut seen_variants = HashSet::new();
+                for variant in &e.variants {
+                    if !seen_variants.insert(variant.name.clone()) {
+                        diagnostics.push(Diagnostic::error(
+                            "RES006",
+                            format!(
+                                "duplicate variant '{}' in enum '{}'",
+                                variant.name, e.name
+                            ),
+                            variant.span,
+                        ));
+                    }
+                }
+            }
+            Item::Trait(t) => {
+                if !seen_types.insert(t.name.clone()) {
+                    diagnostics.push(Diagnostic::error(
+                        "RES004",
+                        format!("duplicate trait definition '{}'", t.name),
+                        t.span,
+                    ));
+                }
+            }
+            Item::Function(f) => {
+                if !seen_fns.insert(f.name.clone()) {
+                    diagnostics.push(Diagnostic::error(
+                        "RES007",
+                        format!("duplicate function definition '{}'", f.name),
+                        f.span,
+                    ));
+                }
+            }
+            Item::Const(c) => {
+                check_forbidden_expr(&c.value, diagnostics);
+            }
+            Item::Impl(_) | Item::Import(_) | Item::TypeAlias(_) => {}
+        }
+    }
+
+    let items_snapshot = module.items.clone();
+    let mut inferred_mut = HashSet::new();
+
+    for item in &items_snapshot {
+        match item {
+            Item::Function(f) => {
+                let mut ctx = FnResolver::new(module, &mut inferred_mut, diagnostics);
+                ctx.resolve_fn(f);
+            }
+            Item::Impl(imp) => {
+                for method in &imp.methods {
+                    let mut ctx = FnResolver::new(module, &mut inferred_mut, diagnostics);
+                    ctx.resolve_fn(method);
+                }
+            }
+            Item::Trait(tr) => {
+                for method in &tr.methods {
+                    if let Some(body) = &method.default_body {
+                        let mut ctx = FnResolver::new(module, &mut inferred_mut, diagnostics);
+                        ctx.push_scope();
+                        for p in &method.params {
+                            ctx.bind_param(p);
+                        }
+                        ctx.resolve_block(body);
+                        ctx.pop_scope();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    module.inferred_mut_bindings = inferred_mut;
+}
+
+#[derive(Debug, Clone)]
+struct BindingInfo {
+    key: BindingKey,
+    explicit_let: bool,
+    explicit_mut: bool,
+}
+
+struct FnResolver<'a> {
+    module: &'a IrModule,
+    inferred_mut: &'a mut HashSet<BindingKey>,
+    diagnostics: &'a mut Vec<Diagnostic>,
+    scopes: Vec<HashMap<String, BindingInfo>>,
+    loop_depth: usize,
+}
+
+impl<'a> FnResolver<'a> {
+    fn new(
+        module: &'a IrModule,
+        inferred_mut: &'a mut HashSet<BindingKey>,
+        diagnostics: &'a mut Vec<Diagnostic>,
+    ) -> Self {
+        Self {
+            module,
+            inferred_mut,
+            diagnostics,
+            scopes: Vec::new(),
+            loop_depth: 0,
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn bind_param(&mut self, param: &Param) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(
+                param.name.clone(),
+                BindingInfo {
+                    key: BindingKey::from_span(param.span),
+                    explicit_let: false,
+                    explicit_mut: matches!(param.self_kind, Some(SelfKind::MutValue)),
+                },
+            );
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<&BindingInfo> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(info) = scope.get(name) {
+                return Some(info);
+            }
+        }
+        None
+    }
+
+    fn mark_mutated(&mut self, name: &str) {
+        if let Some(info) = self.lookup(name) {
+            // Preserve explicit `let` without `mut` so rustc reports E0384 / E0596 honestly.
+            if !info.explicit_let && !info.explicit_mut {
+                self.inferred_mut.insert(info.key.clone());
+            }
+        }
+    }
+
+    fn resolve_fn(&mut self, f: &FnDef) {
+        self.push_scope();
+        for p in &f.params {
+            self.bind_param(p);
+        }
+        self.resolve_block(&f.body);
+        self.pop_scope();
+    }
+
+    fn resolve_block(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            self.resolve_stmt(stmt);
+        }
+    }
+
+    fn resolve_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Let {
+                name,
+                explicit_let,
+                explicit_mut,
+                value,
+                span,
+                ..
+            } => {
+                self.resolve_expr(value);
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(
+                        name.clone(),
+                        BindingInfo {
+                            key: BindingKey::from_span(*span),
+                            explicit_let: *explicit_let,
+                            explicit_mut: *explicit_mut,
+                        },
+                    );
+                }
+            }
+            Stmt::Assign {
+                target,
+                op,
+                value,
+                span,
+            } => {
+                self.resolve_expr(value);
+                match target {
+                    Expr::Ident(name, _) => {
+                        if let Some(_existing) = self.lookup(name) {
+                            self.mark_mutated(name);
+                        } else if *op == AssignOp::Assign {
+                            // First implicit assignment in Python style creates a new binding.
+                            if let Some(scope) = self.scopes.last_mut() {
+                                scope.insert(
+                                    name.clone(),
+                                    BindingInfo {
+                                        key: BindingKey::from_span(*span),
+                                        explicit_let: false,
+                                        explicit_mut: false,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(root) = extract_root_ident(other) {
+                            self.mark_mutated(&root);
+                        }
+                        self.resolve_expr(other);
+                    }
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                self.resolve_expr(expr);
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    self.resolve_expr(v);
+                }
+            }
+            Stmt::If {
+                branches,
+                else_body,
+                ..
+            } => {
+                for (cond, body) in branches {
+                    self.resolve_expr(cond);
+                    self.push_scope();
+                    self.resolve_block(body);
+                    self.pop_scope();
+                }
+                if let Some(eb) = else_body {
+                    self.push_scope();
+                    self.resolve_block(eb);
+                    self.pop_scope();
+                }
+            }
+            Stmt::For {
+                pattern,
+                iter,
+                body,
+                ..
+            } => {
+                self.resolve_expr(iter);
+                self.loop_depth += 1;
+                self.push_scope();
+                self.bind_pattern(pattern);
+                self.resolve_block(body);
+                self.pop_scope();
+                self.loop_depth -= 1;
+            }
+            Stmt::While { cond, body, .. } => {
+                self.resolve_expr(cond);
+                self.loop_depth += 1;
+                self.push_scope();
+                self.resolve_block(body);
+                self.pop_scope();
+                self.loop_depth -= 1;
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                self.resolve_expr(scrutinee);
+                for arm in arms {
+                    self.push_scope();
+                    self.bind_pattern(&arm.pattern);
+                    if let Some(guard) = &arm.guard {
+                        self.resolve_expr(guard);
+                    }
+                    self.resolve_block(&arm.body);
+                    self.pop_scope();
+                }
+            }
+            Stmt::Break(span) => {
+                if self.loop_depth == 0 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "RES008",
+                        "'break' outside of loop",
+                        *span,
+                    ));
+                }
+            }
+            Stmt::Continue(span) => {
+                if self.loop_depth == 0 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "RES009",
+                        "'continue' outside of loop",
+                        *span,
+                    ));
+                }
+            }
+            Stmt::Pass(_) => {}
+        }
+    }
+
+    fn bind_pattern(&mut self, pattern: &Pattern) {
+        match pattern {
+            Pattern::Ident(name, span) => {
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(
+                        name.clone(),
+                        BindingInfo {
+                            key: BindingKey::from_span(*span),
+                            explicit_let: false,
+                            explicit_mut: false,
+                        },
+                    );
+                }
+            }
+            Pattern::TupleStruct { fields, .. } => {
+                for f in fields {
+                    self.bind_pattern(f);
+                }
+            }
+            Pattern::Struct { fields, .. } => {
+                for (fname, sub) in fields {
+                    if let Some(pat) = sub {
+                        self.bind_pattern(pat);
+                    } else if let Some(scope) = self.scopes.last_mut() {
+                        scope.insert(
+                            fname.clone(),
+                            BindingInfo {
+                                key: BindingKey::from_span(pattern.span()),
+                                explicit_let: false,
+                                explicit_mut: false,
+                            },
+                        );
+                    }
+                }
+            }
+            Pattern::Tuple { elems, .. } => {
+                for e in elems {
+                    self.bind_pattern(e);
+                }
+            }
+            Pattern::Or { alts, .. } => {
+                if let Some(first) = alts.first() {
+                    self.bind_pattern(first);
+                }
+            }
+            Pattern::Wildcard(_) | Pattern::Literal(_, _) | Pattern::Path { .. } => {}
+        }
+    }
+
+    fn resolve_expr(&mut self, expr: &Expr) {
+        check_forbidden_expr(expr, self.diagnostics);
+
+        match expr {
+            Expr::Call { callee, args, .. } => {
+                self.resolve_expr(callee);
+                for arg in args {
+                    self.resolve_expr(&arg.value);
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                if self.module.symbols.is_mutating_method(method)
+                    && let Some(root) = extract_root_ident(receiver)
+                {
+                    self.mark_mutated(&root);
+                }
+                self.resolve_expr(receiver);
+                for arg in args {
+                    self.resolve_expr(&arg.value);
+                }
+            }
+            Expr::Ref {
+                is_mut, expr: inner, ..
+            } => {
+                if *is_mut
+                    && let Some(root) = extract_root_ident(inner)
+                {
+                    self.mark_mutated(&root);
+                }
+                self.resolve_expr(inner);
+            }
+            Expr::Unary { expr: inner, .. } | Expr::Try { expr: inner, .. } | Expr::Cast { expr: inner, .. } => {
+                self.resolve_expr(inner);
+            }
+            Expr::Binary { left, right, .. } => {
+                self.resolve_expr(left);
+                self.resolve_expr(right);
+            }
+            Expr::Field { object, .. } => {
+                self.resolve_expr(object);
+            }
+            Expr::Index { object, index, .. } => {
+                self.resolve_expr(object);
+                self.resolve_expr(index);
+            }
+            Expr::List { elems, .. } | Expr::Tuple { elems, .. } => {
+                for e in elems {
+                    self.resolve_expr(e);
+                }
+            }
+            Expr::Dict { entries, .. } => {
+                for (k, v) in entries {
+                    self.resolve_expr(k);
+                    self.resolve_expr(v);
+                }
+            }
+            Expr::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    self.resolve_expr(s);
+                }
+                if let Some(e) = end {
+                    self.resolve_expr(e);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.resolve_expr(v);
+                }
+            }
+            Expr::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.resolve_expr(cond);
+                self.resolve_expr(then_expr);
+                self.resolve_expr(else_expr);
+            }
+            Expr::Closure { body, .. } => {
+                self.push_scope();
+                self.resolve_expr(body);
+                self.pop_scope();
+            }
+            Expr::FStr(parts, span) => {
+                for part in parts {
+                    if let FStrPart::Expr { expr: raw_expr, .. } = part {
+                        reject_forbidden_in_raw_expr(raw_expr, *span, self.diagnostics);
+                    }
+                }
+            }
+            Expr::Int(_, _)
+            | Expr::Float(_, _)
+            | Expr::Str(_, _)
+            | Expr::Bool(_, _)
+            | Expr::None(_)
+            | Expr::Ident(_, _)
+            | Expr::Path(_, _) => {}
+        }
+    }
+}
+
+fn check_forbidden_expr(expr: &Expr, diagnostics: &mut Vec<Diagnostic>) {
+    match expr {
+        Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::Ident(name, span) if is_forbidden_builtin(name) => {
+                emit_forbidden_diag(name, *span, diagnostics);
+            }
+            Expr::Field { field, .. } if is_forbidden_builtin(field) => {
+                emit_forbidden_diag(field, callee.span(), diagnostics);
+            }
+            Expr::Path(parts, span) => {
+                if let Some(last) = parts.last()
+                    && is_forbidden_builtin(last)
+                {
+                    emit_forbidden_diag(last, *span, diagnostics);
+                }
+            }
+            _ => {}
+        },
+        Expr::Ident(name, span) if is_forbidden_builtin(name) => {
+            emit_forbidden_diag(name, *span, diagnostics);
+        }
+        _ => {}
+    }
+}
+
+fn reject_forbidden_in_raw_expr(raw: &str, span: Span, diagnostics: &mut Vec<Diagnostic>) {
+    let trimmed = raw.trim();
+    for name in FORBIDDEN_BUILTINS {
+        let prefix = format!("{name}(");
+        if trimmed == *name || trimmed.starts_with(&prefix) {
+            emit_forbidden_diag(name, span, diagnostics);
+            return;
+        }
+    }
+}
+
+fn is_forbidden_builtin(name: &str) -> bool {
+    FORBIDDEN_BUILTINS.contains(&name)
+}
+
+fn emit_forbidden_diag(name: &str, span: Span, diagnostics: &mut Vec<Diagnostic>) {
+    diagnostics.push(
+        Diagnostic::error(
+            "RES001",
+            format!("dynamic builtin '{name}' is forbidden in Oxpy"),
+            span,
+        )
+        .with_label(format!("'{name}' relies on runtime reflection or dynamic code execution"))
+        .with_note("Oxpy guarantees static typing, ownership checking, and zero runtime eval/reflection")
+        .with_help("use typed structs, enums, traits, match expressions, or explicit HashMap lookups instead"),
+    );
+}
+
+fn extract_root_ident(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Ident(name, _) => Some(name.clone()),
+        Expr::Field { object, .. } | Expr::Index { object, .. } => extract_root_ident(object),
+        _ => None,
+    }
+}

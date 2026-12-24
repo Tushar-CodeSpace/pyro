@@ -1,0 +1,24 @@
+pub def clamp(value: int, low: int, high: int) -> int:
+    if value < low:
+        return low
+    elif value > high:
+        return high
+    return value
+
+
+pub def fib(n: int) -> int:
+    if n <= 1:
+        return n
+    a = 0
+    b = 1
+    for _ in range(2, n + 1):
+        next_val = a + b
+        a = b
+        b = next_val
+    return b
+
+
+pub def safe_div(num: int, den: int) -> int or str:
+    if den == 0:
+        return Err(String("division by zero"))
+    return Ok(num / den)

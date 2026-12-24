@@ -1,0 +1,25 @@
+import math
+
+def greet(name: str) -> str:
+    return f"hello from oxpy, {name}"
+
+
+def maybe_label(flag: bool) -> str?:
+    if flag:
+        return Some(String("ready"))
+    return None
+
+
+def main() -> int or str:
+    msg = greet(String("world"))
+    print(msg)
+    status = maybe_label(True)
+    match status:
+        case Some(label):
+            print(f"status: {label}")
+        case None:
+            print("status: empty")
+    quotient = math.safe_div(84, 2)?
+    print(f"84 / 2 = {quotient}")
+    print(f"fib(10) = {math.fib(10)}")
+    return Ok(0)

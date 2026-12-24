@@ -1,0 +1,41 @@
+struct Frame:
+    width: int
+    height: int
+    title: str
+
+
+enum BorderStyle:
+    Single
+    Double
+    Rounded(int)
+
+
+impl Frame:
+    pub def new(width: int, height: int, title: str) -> Frame:
+        return Frame { width: width, height: height, title: title }
+
+    pub def area(self) -> int:
+        return self.width * self.height
+
+    pub def resize(&mut self, width: int, height: int):
+        self.width = width
+        self.height = height
+
+
+def describe_border(style: BorderStyle) -> str:
+    match style:
+        case BorderStyle.Single:
+            return String("single-line")
+        case BorderStyle.Double:
+            return String("double-line")
+        case BorderStyle.Rounded(radius):
+            return f"rounded({radius})"
+
+
+def main():
+    frame = Frame.new(80, 24, String("oxpy-shell"))
+    print(f"initial: {frame.title} area={frame.area()}")
+    frame.resize(120, 40)
+    print(f"resized: {frame.title} area={frame.area()}")
+    border = describe_border(BorderStyle.Rounded(4))
+    print(f"border: {border}")

@@ -1,0 +1,28 @@
+# Build artifacts
+/target/
+/oxpyc/target/
+/build/
+*.rs.gen
+*.oxp.rs
+*.oxp.bin
+
+# Benchmark outputs
+/benchmarks/results/
+/benchmarks/*.bin
+/benchmarks/__pycache__/
+__pycache__/
+*.pyc
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local environment files (never commit credentials)
+.env
+.env.*
+*.pem
+*.key
