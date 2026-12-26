@@ -1327,3 +1327,60 @@ fn py_compat_mode_reports_mixed_project_without_binary() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn py_compat_dedups_res001_and_hints_stdlib_imports() {
+    assert!(oxpyc::resolver::stdlib_import_hint("os").is_some());
+    assert!(oxpyc::resolver::stdlib_import_hint("sys").is_some());
+    assert!(oxpyc::resolver::stdlib_import_hint("json").is_some());
+    assert!(oxpyc::resolver::stdlib_import_hint("my_local_mod").is_none());
+
+    let src = "\
+import os
+
+def parse_flag(arg):
+    return eval(arg)
+
+def main():
+    print(parse_flag(\"1 + 1\"))
+
+if __name__ == \"__main__\":
+    main()
+";
+    let file = temp_oxp_file("cli_tool.py", src);
+    let dir = file.parent().unwrap();
+    let out_bin = dir.join("no_cli_bin");
+
+    let out = run_oxpy(&[
+        "run",
+        file.to_str().unwrap(),
+        "--compat",
+        "-o",
+        out_bin.to_str().unwrap(),
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(!out_bin.exists(), "compat failure must not write a binary");
+    assert_eq!(
+        stderr.matches("error[RES001]").count(),
+        1,
+        "expected exactly 1 deduplicated RES001, got:\n{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("error[RES002]").count(),
+        1,
+        "expected exactly 1 RES002, got:\n{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("error[RES012]").count(),
+        1,
+        "expected exactly 1 RES012, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("3 blocking diagnostic(s)")
+            && stderr.contains("CPython module 'os' is not yet mapped"),
+        "unexpected compat report:\n{stderr}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

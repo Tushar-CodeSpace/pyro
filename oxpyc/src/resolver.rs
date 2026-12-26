@@ -104,6 +104,8 @@ pub fn resolve_project(
     }
     resolve_module(&mut root_module, &mut diagnostics);
 
+    dedup_diagnostics(&mut diagnostics);
+
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
@@ -112,6 +114,45 @@ pub fn resolve_project(
         root_module,
         imported_modules,
     })
+}
+
+/// Removes duplicate diagnostics emitted at the exact same `(code, span, message)`
+/// (for example `RES001` firing on both `Expr::Call` and its child `Expr::Ident` callee).
+fn dedup_diagnostics(diagnostics: &mut Vec<Diagnostic>) {
+    let mut seen = HashSet::new();
+    diagnostics.retain(|d| {
+        seen.insert((
+            d.code.clone(),
+            d.span.map(|s| (s.file_id, s.start, s.end)),
+            d.message.clone(),
+        ))
+    });
+}
+
+/// Returns targeted `RES002` guidance for well-known CPython stdlib modules
+/// that are not mapped in Oxpy's static subset (no silent CPython fallback).
+pub fn stdlib_import_hint(module_root: &str) -> Option<&'static str> {
+    match module_root {
+        "os" => Some(
+            "CPython module 'os' is not yet mapped in Oxpy; pass explicit env/path values or run with `python3`",
+        ),
+        "sys" => Some(
+            "CPython module 'sys' is not yet mapped in Oxpy; pass explicit arguments or run with `python3`",
+        ),
+        "json" => Some(
+            "CPython module 'json' is not yet mapped in Oxpy; use typed inputs or run with `python3`",
+        ),
+        "re" => Some(
+            "CPython module 're' is not yet mapped in Oxpy; use plain string checks or run with `python3`",
+        ),
+        "math" => Some(
+            "CPython module 'math' is not yet mapped in Oxpy; use built-in arithmetic or explicit helper functions",
+        ),
+        "pathlib" => Some(
+            "CPython module 'pathlib' is not yet mapped in Oxpy; pass explicit file path strings or run with `python3`",
+        ),
+        _ => None,
+    }
 }
 
 fn relative_anchor(base_dir: &Path, relative_level: usize) -> PathBuf {
@@ -309,13 +350,19 @@ fn load_imports(
         };
 
         let Some(found) = candidates.into_iter().find(|p| p.is_file()) else {
+            let help = if imp.relative_level == 0 {
+                stdlib_import_hint(imp.module[0].as_str())
+                    .unwrap_or("ensure the '.py' module or package '__init__.py' exists relative to the project root")
+            } else {
+                "ensure the '.py' module or package '__init__.py' exists relative to the importing package"
+            };
             diagnostics.push(
                 Diagnostic::error(
                     "RES002",
                     format!("cannot find module '{}'", imp.module.join(".")),
                     imp.span,
                 )
-                .with_help("ensure the '.py' module or package '__init__.py' exists relative to the project root"),
+                .with_help(help),
             );
             continue;
         };

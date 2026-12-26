@@ -14,14 +14,13 @@ Oxpy reports errors with exact `file:line:col` spans before invoking `rustc` whe
 ### `RES001` - Forbidden Dynamic Builtin
 
 - **Cause:** Use of `eval`, `exec`, `getattr`, `setattr`, `delattr`, `globals`, or `locals`, including inside `const` expressions or f-strings.
+- **Deduplication:** Resolver diagnostics are deduplicated by `(code, span, message)`, so a direct call such as `eval(arg)` emits a single `RES001` entry rather than duplicating across `Expr::Call` and its child `Expr::Ident` callee.
 - **Fix:** Replace dynamic evaluation/reflection with static control flow and typed lookups. If dynamic execution is required, run the script with `rpy` or `python3`.
 
 ### `RES002` - Module Not Found
 
-- **Cause:** An imported module or relative target does not resolve to a `.py` file or package `__init__.py`. Common when dogfooding existing Python utilities that import CPython stdlib modules such as `os`, `sys`, `json`, or `re` (not yet mapped in Oxpy).
+- **Cause:** An imported module or relative target does not resolve to a `.py` file or package `__init__.py`. For common CPython stdlib modules (`os`, `sys`, `json`, `re`, `math`, `pathlib`), Oxpy emits targeted guidance explaining that the module is not yet mapped (with no silent CPython fallback).
 - **Fix:** Confirm the file path relative to the importing package or project root, ensure `__init__.py` exists for package imports, or run stdlib-dependent utilities with `python3`.
-
-*(Dogfooding note: on direct calls like `eval(arg)`, `RES001` currently emits twice because `check_forbidden_expr` checks both `Expr::Call` and the child `Expr::Ident` callee during recursion. `--compat` still reports the exact span and writes no partial binary.)*
 
 ### `RES003` - Failed to Read Module
 
