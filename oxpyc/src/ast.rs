@@ -30,6 +30,8 @@ pub struct ImportName {
 #[derive(Debug, Clone)]
 pub struct ImportItem {
     pub module: Vec<String>,
+    /// Number of leading dots in relative imports (`0` = absolute, `1` = `.`, `2` = `..`).
+    pub relative_level: usize,
     pub names: Option<Vec<ImportName>>,
     pub alias: Option<String>,
     pub span: Span,

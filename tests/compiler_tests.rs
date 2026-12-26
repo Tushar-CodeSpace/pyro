@@ -667,7 +667,7 @@ fn py_source_kind_cache_and_extension_rejection() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(
-        stderr.contains("unsupported input extension") && stderr.contains(".oxp") && stderr.contains(".py"),
+        stderr.contains("unsupported input extension") && stderr.contains(".py") && !stderr.contains(".oxp"),
         "unexpected stderr:\n{stderr}"
     );
     let _ = fs::remove_dir_all(bad.parent().unwrap());
@@ -1132,4 +1132,198 @@ fn py_main_guard_rejects_invalid_forms_with_par010() {
         assert!(!out_bin.exists(), "{name}: partial binary should not exist");
         let _ = fs::remove_dir_all(dir);
     }
+}
+
+#[test]
+fn cli_help_and_errors_are_py_only() {
+    let help = run_oxpy(&["--help"]);
+    assert!(help.status.success());
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(help_out.contains("<entry.py|project_dir>"), "got:\n{help_out}");
+    assert!(!help_out.contains(".oxp"), "help should not advertise .oxp:\n{help_out}");
+
+    let missing = run_oxpy(&["build"]);
+    assert!(!missing.status.success());
+    let missing_err = String::from_utf8_lossy(&missing.stderr);
+    assert!(missing_err.contains(".py"), "got:\n{missing_err}");
+    assert!(!missing_err.contains(".oxp"), "missing input error should not mention .oxp:\n{missing_err}");
+}
+
+#[test]
+fn py_multifile_project_build_and_parity() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("oxpy_proj_{}_{stamp}", std::process::id()));
+    let pkg = root.join("pkg");
+    fs::create_dir_all(&pkg).expect("create project package dir");
+
+    let init_py = pkg.join("__init__.py");
+    fs::write(
+        &init_py,
+        "\
+from . import math_ops
+
+def scale_and_bump(x: int) -> int:
+    return math_ops.bump(x * 2)
+",
+    )
+    .expect("write pkg/__init__.py");
+
+    let math_ops_py = pkg.join("math_ops.py");
+    fs::write(
+        &math_ops_py,
+        "def bump(v: int) -> int:\n    return v + 5\n",
+    )
+    .expect("write pkg/math_ops.py");
+
+    let main_py = root.join("main.py");
+    fs::write(
+        &main_py,
+        "\
+from pkg import scale_and_bump
+
+def main():
+    nums: list[int] = [1, 2, 3]
+    total: int = 0
+    for n in nums:
+        total += scale_and_bump(n)
+    print(total)
+
+if __name__ == \"__main__\":
+    main()
+",
+    )
+    .expect("write main.py");
+
+    let out_bin = root.join("proj_bin");
+    let build_out = run_oxpy(&[
+        "build",
+        root.to_str().unwrap(),
+        "-o",
+        out_bin.to_str().unwrap(),
+        "--cache",
+    ]);
+    assert!(
+        build_out.status.success(),
+        "project build failed:\n{}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    assert!(out_bin.is_file());
+
+    let native_out = Command::new(&out_bin)
+        .output()
+        .expect("run standalone project binary");
+    assert!(native_out.status.success());
+
+    let py_out = Command::new("python3")
+        .arg(&main_py)
+        .output()
+        .expect("run python3 on project main.py");
+    assert!(
+        py_out.status.success(),
+        "python3 failed:\n{}",
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&native_out.stdout).trim(),
+        String::from_utf8_lossy(&py_out.stdout).trim()
+    );
+    assert_eq!(String::from_utf8_lossy(&native_out.stdout).trim(), "27");
+
+    // Default output binary name when `-o` is omitted must be `./<dir_name>`.
+    let out_cwd = std::env::temp_dir().join(format!("oxpy_proj_out_{}_{stamp}", std::process::id()));
+    fs::create_dir_all(&out_cwd).expect("create output cwd");
+    let dir_name = root.file_name().unwrap().to_str().unwrap();
+    let default_bin = out_cwd.join(dir_name);
+    let default_build = Command::new(oxpy_bin())
+        .current_dir(&out_cwd)
+        .args(["build", root.to_str().unwrap()])
+        .output()
+        .expect("run default project build");
+    assert!(
+        default_build.status.success(),
+        "default project build failed:\n{}",
+        String::from_utf8_lossy(&default_build.stderr)
+    );
+    assert!(default_bin.is_file(), "expected default binary {}", default_bin.display());
+    let _ = fs::remove_dir_all(&out_cwd);
+
+    // Building from the project's parent without `-o` must report the directory collision clearly.
+    let collide = Command::new(oxpy_bin())
+        .current_dir(root.parent().unwrap())
+        .args(["build", root.to_str().unwrap()])
+        .output()
+        .expect("run colliding default build");
+    assert!(!collide.status.success());
+    let collide_err = String::from_utf8_lossy(&collide.stderr);
+    assert!(
+        collide_err.contains("existing directory") && collide_err.contains("-o"),
+        "unexpected collision error:\n{collide_err}"
+    );
+
+    // Editing transitive relative module `pkg/math_ops.py` must invalidate `.oxpy-cache/`.
+    fs::write(
+        &math_ops_py,
+        "def bump(v: int) -> int:\n    return v + 10\n",
+    )
+    .unwrap();
+    let rebuilt = run_oxpy(&["run", root.to_str().unwrap(), "--cache"]);
+    assert!(
+        rebuilt.status.success(),
+        "cached rebuild failed:\n{}",
+        String::from_utf8_lossy(&rebuilt.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&rebuilt.stdout).trim(), "42");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn py_compat_mode_reports_mixed_project_without_binary() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("oxpy_compat_{}_{stamp}", std::process::id()));
+    fs::create_dir_all(&root).expect("create compat project dir");
+
+    fs::write(
+        root.join("dyn_helper.py"),
+        "def bad(x) -> int:\n    return eval(\"1\")\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.py"),
+        "from dyn_helper import bad\n\ndef main():\n    print(bad(1))\n",
+    )
+    .unwrap();
+
+    let out_bin = root.join("should_not_exist");
+    let out = run_oxpy(&[
+        "build",
+        root.to_str().unwrap(),
+        "--compat",
+        "-o",
+        out_bin.to_str().unwrap(),
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "expected compat report exit non-zero");
+    assert!(
+        stderr.contains("compatibility report")
+            && stderr.contains("RES001")
+            && stderr.contains("RES012")
+            && stderr.contains("dyn_helper.py:2:12")
+            && stderr.contains("rpy")
+            && stderr.contains("python3"),
+        "unexpected compat report:\n{stderr}"
+    );
+    assert!(!out_bin.exists(), "compat failure must not write a partial binary");
+
+    let fb = run_oxpy(&["check", root.to_str().unwrap(), "--fallback"]);
+    assert!(!fb.status.success());
+    assert!(String::from_utf8_lossy(&fb.stderr).contains("compatibility report"));
+
+    let _ = fs::remove_dir_all(&root);
 }

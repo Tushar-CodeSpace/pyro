@@ -220,7 +220,15 @@ impl Parser {
     fn parse_import(&mut self) -> Result<ImportItem, Diagnostic> {
         let start = self.peek().span;
         if self.eat(&TokenKind::From) {
-            let module = self.parse_dotted_path()?;
+            let mut relative_level = 0usize;
+            while self.eat(&TokenKind::Dot) {
+                relative_level += 1;
+            }
+            let module = if relative_level > 0 && self.check(&TokenKind::Import) {
+                Vec::new()
+            } else {
+                self.parse_dotted_path()?
+            };
             self.expect(&TokenKind::Import, "'import'")?;
             let mut names = Vec::new();
             loop {
@@ -243,6 +251,7 @@ impl Parser {
             self.expect_newline_or_eof()?;
             Ok(ImportItem {
                 module,
+                relative_level,
                 names: Some(names),
                 alias: None,
                 span: start.merge(end),
@@ -259,6 +268,7 @@ impl Parser {
             self.expect_newline_or_eof()?;
             Ok(ImportItem {
                 module,
+                relative_level: 0,
                 names: None,
                 alias,
                 span: start.merge(end),

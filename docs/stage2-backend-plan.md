@@ -9,7 +9,7 @@
 
 Stage-2 backends consume the following re-exported API directly from `oxpyc` without duplicating rules or adding dependencies to `oxpyc`:
 
-- `oxpyc::SourceKind` (`Oxp`, `Py`)
+- `oxpyc::SourceKind` (`Py` for all user-facing CLI inputs; `Oxp` retained strictly as an internal legacy shim)
 - `oxpyc::BackendKind` (`RustcStage1`, `CraneliftStage2`)
 - `oxpyc::CACHE_FORMAT_VERSION` (`2`, wire format `OXPYBC\0`)
 - `oxpyc::VERIFIER_CONTRACT_VERSION` (`1`, covering `VER001`-`VER006`)

@@ -7,7 +7,7 @@ use crate::cache;
 use crate::codegen_rust::{GeneratedRust, generate_rust};
 use crate::ir_verify::verify_program;
 use crate::json::parse_json;
-use crate::resolver::resolve_program;
+use crate::resolver::resolve_project;
 use crate::span::{CodegenLineMap, Diagnostic, Severity, SourceMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,7 +26,62 @@ pub struct CompileOptions {
     pub keep_rs: bool,
     pub debug: bool,
     pub use_cache: bool,
+    pub compat: bool,
     pub run_args: Vec<String>,
+}
+
+/// Resolves a `.py` file or project directory into `(entry_path, project_root, default_bin_stem)`.
+fn resolve_entrypoint(input: &Path) -> Result<(PathBuf, Option<PathBuf>, String), String> {
+    if input.is_dir() {
+        let candidates = ["main.py", "__main__.py", "app.py", "src/main.py"];
+        for rel in candidates {
+            let p = input.join(rel);
+            if p.is_file() {
+                let dir_stem = fs::canonicalize(input)
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .or_else(|| input.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| "oxpy_app".to_string());
+                return Ok((p, Some(input.to_path_buf()), dir_stem));
+            }
+        }
+        return Err(format!(
+            "no Python entrypoint found in directory '{}' (checked: {})",
+            input.display(),
+            candidates.join(", ")
+        ));
+    }
+    if !input.is_file() {
+        return Err(format!("input file or directory not found: '{}'", input.display()));
+    }
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("oxpy_out")
+        .to_string();
+    Ok((input.to_path_buf(), None, stem))
+}
+
+fn format_compat_report(entry: &Path, diags: &[Diagnostic], source_map: &SourceMap) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "compatibility report for '{}' ({} blocking diagnostic(s)):\n",
+        entry.display(),
+        diags.len()
+    ));
+    for d in diags {
+        out.push_str(&d.render(source_map));
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str(
+        "note: no native binary was written (--compat never falls back silently to CPython)\n",
+    );
+    out.push_str(
+        "help: refactor the reported lines to the static `.py` subset, or run this project with `rpy` or `python3`\n",
+    );
+    out
 }
 
 /// Remapped diagnostic summary returned to CLI and tests.
@@ -38,16 +93,14 @@ pub struct CompileResult {
 }
 
 pub fn execute(opts: &CompileOptions) -> Result<CompileResult, String> {
-    if !opts.input.is_file() {
-        return Err(format!("input file not found: '{}'", opts.input.display()));
-    }
-    let source_kind = cache::SourceKind::from_path(&opts.input)?;
-    let src = fs::read_to_string(&opts.input)
-        .map_err(|e| format!("failed to read '{}': {e}", opts.input.display()))?;
+    let (entry_path, project_root, default_stem) = resolve_entrypoint(&opts.input)?;
+    let source_kind = cache::SourceKind::from_path(&entry_path)?;
+    let src = fs::read_to_string(&entry_path)
+        .map_err(|e| format!("failed to read '{}': {e}", entry_path.display()))?;
 
-    let cache_dir = opts
-        .input
-        .parent()
+    let cache_dir = project_root
+        .as_deref()
+        .or_else(|| entry_path.parent())
         .unwrap_or_else(|| Path::new("."))
         .join(".oxpy-cache");
     let tc_hash = if opts.use_cache {
@@ -57,17 +110,15 @@ pub fn execute(opts: &CompileOptions) -> Result<CompileResult, String> {
     };
 
     // Fast path for cached build/run when `--cache` is enabled and no emitted Rust is requested.
-    if opts.use_cache && !opts.emit_rs && !opts.keep_rs && opts.mode != CommandMode::Check {
+    if opts.use_cache && !opts.compat && !opts.emit_rs && !opts.keep_rs && opts.mode != CommandMode::Check {
         if let Some(cached_bin) =
-            cache::load_cached_bin(&cache_dir, &opts.input, &src, tc_hash, opts.debug)
+            cache::load_cached_bin(&cache_dir, &entry_path, &src, tc_hash, opts.debug)
         {
             if opts.mode == CommandMode::Build {
-                let stem = opts
-                    .input
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("oxpy_out");
-                let target = opts.output.clone().unwrap_or_else(|| PathBuf::from(stem));
+                let target = opts
+                    .output
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(&default_stem));
                 fs::copy(&cached_bin, &target)
                     .map_err(|e| format!("failed to restore cached binary: {e}"))?;
                 return Ok(CompileResult {
@@ -95,16 +146,28 @@ pub fn execute(opts: &CompileOptions) -> Result<CompileResult, String> {
     }
 
     let mut source_map = SourceMap::new();
-    let stdlib_dir = locate_stdlib(&opts.input);
-    let ir = match resolve_program(&opts.input, src.clone(), &mut source_map, stdlib_dir.as_deref()) {
+    let stdlib_dir = locate_stdlib(&entry_path);
+    let ir = match resolve_project(
+        &entry_path,
+        src.clone(),
+        project_root.as_deref(),
+        &mut source_map,
+        stdlib_dir.as_deref(),
+    ) {
         Ok(program) => program,
         Err(diags) => {
+            if opts.compat {
+                return Err(format_compat_report(&entry_path, &diags, &source_map));
+            }
             let rendered: Vec<String> = diags.iter().map(|d| d.render(&source_map)).collect();
             return Err(rendered.join("\n"));
         }
     };
 
     if let Err(diags) = verify_program(&ir) {
+        if opts.compat {
+            return Err(format_compat_report(&entry_path, &diags, &source_map));
+        }
         let rendered: Vec<String> = diags.iter().map(|d| d.render(&source_map)).collect();
         return Err(rendered.join("\n"));
     }
@@ -134,15 +197,11 @@ pub fn execute(opts: &CompileOptions) -> Result<CompileResult, String> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
-    let stem = opts
-        .input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("oxpy_out");
+    let stem = default_stem.as_str();
 
     let temp_dir = std::env::temp_dir();
     let rs_path = if opts.keep_rs {
-        opts.input.with_extension("oxp.rs")
+        entry_path.with_extension("oxp.rs")
     } else {
         temp_dir.join(format!("oxpy_gen_{pid}_{stamp}.rs"))
     };
@@ -152,10 +211,19 @@ pub fn execute(opts: &CompileOptions) -> Result<CompileResult, String> {
 
     let bin_path = match (&opts.output, opts.mode) {
         (Some(p), _) => p.clone(),
-        (None, CommandMode::Build) => PathBuf::from(stem),
+        (None, CommandMode::Build) => PathBuf::from(&default_stem),
         (None, CommandMode::Run) => temp_dir.join(format!("oxpy_bin_{stem}_{pid}_{stamp}")),
         (None, CommandMode::Check) => temp_dir.join(format!("oxpy_chk_{stem}_{pid}_{stamp}.rmeta")),
     };
+    if opts.mode == CommandMode::Build && bin_path.is_dir() {
+        if !opts.keep_rs {
+            let _ = fs::remove_file(&rs_path);
+        }
+        return Err(format!(
+            "output path '{}' is an existing directory; pass '-o <out_bin>' to choose a binary path",
+            bin_path.display()
+        ));
+    }
 
     let crate_name = sanitize_crate_name(stem);
     // Ambient RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS are intentionally NOT forwarded
@@ -227,7 +295,7 @@ pub fn execute(opts: &CompileOptions) -> Result<CompileResult, String> {
     if opts.use_cache && opts.mode != CommandMode::Check {
         let _ = cache::store_cached_bin(
             &cache_dir,
-            &opts.input,
+            &entry_path,
             &src,
             tc_hash,
             opts.debug,
