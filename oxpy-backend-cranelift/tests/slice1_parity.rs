@@ -97,3 +97,20 @@ def container_work(n: int) -> int:
 ";
     assert_three_way_parity(src, "container_work", &[0, 1, 3, 6]);
 }
+
+#[test]
+fn cranelift_early_return_and_container_reassign_matches_oxpyc_and_python3() {
+    let src = "\
+def early_exit(n: int) -> int:
+    nums: list[int] = [10, 20]
+    counts: dict[int, int] = {0: 1}
+    if n < 0:
+        return counts[0] + nums[0]
+    nums = [3, 4, 5]
+    counts = {0: 9}
+    if n == 0:
+        return len(nums) + counts[0]
+    return nums[2] + counts[0] + n
+";
+    assert_three_way_parity(src, "early_exit", &[-2, 0, 7]);
+}

@@ -373,6 +373,18 @@ struct FnLowerer<'a> {
 impl<'a> FnLowerer<'a> {
     fn define_var(&mut self, name: &str, ty: Type, kind: VarKind) -> Variable {
         if let Some(&existing) = self.vars.get(name) {
+            // Free the previous live container handle before overwriting it.
+            match self.var_kinds.get(name).copied() {
+                Some(VarKind::List) if kind == VarKind::List => {
+                    let old_ptr = self.fb.use_var(existing);
+                    self.fb.ins().call(self.rt.list_free, &[old_ptr]);
+                }
+                Some(VarKind::Dict) if kind == VarKind::Dict => {
+                    let old_ptr = self.fb.use_var(existing);
+                    self.fb.ins().call(self.rt.dict_free, &[old_ptr]);
+                }
+                _ => {}
+            }
             return existing;
         }
         let var = self.fb.declare_var(ty);
