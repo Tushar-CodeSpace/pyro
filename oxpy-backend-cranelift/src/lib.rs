@@ -15,11 +15,11 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use oxpy_rt::{
-    OxpyListI64, list_into_vec, oxpy_rt_dict_free, oxpy_rt_dict_get, oxpy_rt_dict_len,
-    oxpy_rt_dict_new, oxpy_rt_dict_set, oxpy_rt_floor_div_i64, oxpy_rt_list_free, oxpy_rt_list_get,
-    oxpy_rt_list_len, oxpy_rt_list_new, oxpy_rt_list_push, oxpy_rt_list_set, oxpy_rt_mod_i64,
-    oxpy_rt_str_dict_free, oxpy_rt_str_dict_get, oxpy_rt_str_dict_len, oxpy_rt_str_dict_new,
-    oxpy_rt_str_dict_set,
+    OxpyListI64, OxpyStrDictI64, list_into_vec, oxpy_rt_dict_free, oxpy_rt_dict_get,
+    oxpy_rt_dict_len, oxpy_rt_dict_new, oxpy_rt_dict_set, oxpy_rt_floor_div_i64, oxpy_rt_list_free,
+    oxpy_rt_list_get, oxpy_rt_list_len, oxpy_rt_list_new, oxpy_rt_list_push, oxpy_rt_list_set,
+    oxpy_rt_mod_i64, oxpy_rt_str_dict_free, oxpy_rt_str_dict_get, oxpy_rt_str_dict_len,
+    oxpy_rt_str_dict_new, oxpy_rt_str_dict_set, str_dict_into_map,
 };
 use oxpyc::ast::{AssignOp, BinaryOp, Expr, FnDef, Item, Stmt, TypeExpr, UnaryOp};
 use oxpyc::{
@@ -58,6 +58,7 @@ pub fn stage2_cache_fingerprint(source_kind: SourceKind, target_isa: Option<&str
 enum RetKind {
     Int,
     List,
+    StrDict,
 }
 
 /// Owns a finalized Cranelift JIT module and exposes compiled functions.
@@ -142,6 +143,46 @@ impl CompiledJitModule {
             }
         };
         Ok(unsafe { list_into_vec(raw) })
+    }
+
+    /// Invokes a compiled function returning an owned `dict[str, int]`, consuming the handle safely.
+    pub fn call_str_dict(&self, name: &str, args: &[i64]) -> Result<HashMap<String, i64>, String> {
+        let &(func_id, arity, ret_kind) = self
+            .functions
+            .get(name)
+            .ok_or_else(|| format!("compiled function '{name}' not found"))?;
+        if ret_kind != RetKind::StrDict {
+            return Err(format!("function '{name}' does not return `dict[str, int]`"));
+        }
+        if args.len() != arity {
+            return Err(format!(
+                "function '{name}' expects {arity} argument(s), got {}",
+                args.len()
+            ));
+        }
+        let code_ptr = self.module.get_finalized_function(func_id);
+        // SAFETY: `compile_i64_slice` declares every `RetKind::StrDict` function returning an
+        // owned `*mut OxpyStrDictI64` that is not freed on exit (ownership transfers here).
+        let raw = unsafe {
+            match arity {
+                0 => {
+                    let f: extern "C" fn() -> *mut OxpyStrDictI64 = std::mem::transmute(code_ptr);
+                    f()
+                }
+                1 => {
+                    let f: extern "C" fn(i64) -> *mut OxpyStrDictI64 =
+                        std::mem::transmute(code_ptr);
+                    f(args[0])
+                }
+                2 => {
+                    let f: extern "C" fn(i64, i64) -> *mut OxpyStrDictI64 =
+                        std::mem::transmute(code_ptr);
+                    f(args[0], args[1])
+                }
+                other => return Err(format!("unsupported JIT arity {other} (supports 0..=2)")),
+            }
+        };
+        Ok(unsafe { str_dict_into_map(raw) })
     }
 }
 
@@ -357,6 +398,17 @@ fn is_list_i64_type(ty: &TypeExpr) -> bool {
     )
 }
 
+fn is_str_dict_i64_type(ty: &TypeExpr) -> bool {
+    matches!(
+        ty,
+        TypeExpr::Named { path, args, .. }
+            if args.len() == 2
+                && path.last().is_some_and(|n| n == "dict" || n == "Dict" || n == "Map" || n == "HashMap")
+                && is_str_type(&args[0])
+                && is_i64_type(&args[1])
+    )
+}
+
 fn container_kind_from_type(ty: &TypeExpr) -> Option<VarKind> {
     match ty {
         TypeExpr::Named { path, args, .. } => match path.last()?.as_str() {
@@ -400,9 +452,10 @@ fn lower_function(
     let ret_kind = match &f.ret_type {
         Some(ty) if is_i64_type(ty) => RetKind::Int,
         Some(ty) if is_list_i64_type(ty) => RetKind::List,
+        Some(ty) if is_str_dict_i64_type(ty) => RetKind::StrDict,
         _ => {
             return Err(format!(
-                "function '{}' must declare return type `int`, `i64`, or `list[int]`",
+                "function '{}' must declare return type `int`, `i64`, `list[int]`, or `dict[str, int]`",
                 f.name
             ));
         }
@@ -414,7 +467,7 @@ fn lower_function(
     }
     sig.returns.push(AbiParam::new(match ret_kind {
         RetKind::Int => types::I64,
-        RetKind::List => ptr_ty,
+        RetKind::List | RetKind::StrDict => ptr_ty,
     }));
 
     let func_id = module
@@ -455,7 +508,7 @@ fn lower_function(
             let zero = lowerer.fb.ins().iconst(
                 match ret_kind {
                     RetKind::Int => types::I64,
-                    RetKind::List => ptr_ty,
+                    RetKind::List | RetKind::StrDict => ptr_ty,
                 },
                 0,
             );
@@ -748,6 +801,32 @@ impl<'a> FnLowerer<'a> {
                             _ => {
                                 return Err(
                                     "list-returning function must return a `list[int]` variable or literal".into(),
+                                );
+                            }
+                        }
+                    }
+                    RetKind::StrDict => {
+                        let Some(v) = value else {
+                            return Err("dict-returning function must return a `dict[str, int]`".into());
+                        };
+                        match v {
+                            Expr::Ident(name, _)
+                                if self.var_kinds.get(name) == Some(&VarKind::StrDict) =>
+                            {
+                                let var = self.vars[name];
+                                let val = self.fb.use_var(var);
+                                // Transfer ownership of `var` to caller; free all other locals.
+                                self.emit_frees_except(Some(var));
+                                self.fb.ins().return_(&[val]);
+                            }
+                            Expr::Dict { .. } => {
+                                let val = self.lower_expr_with_hint(v, VarKind::StrDict)?;
+                                self.emit_frees_except(None);
+                                self.fb.ins().return_(&[val]);
+                            }
+                            _ => {
+                                return Err(
+                                    "dict-returning function must return a `dict[str, int]` variable or literal".into(),
                                 );
                             }
                         }

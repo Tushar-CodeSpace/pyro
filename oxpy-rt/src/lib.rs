@@ -171,6 +171,15 @@ pub unsafe fn str_dict_free(dict: *mut OxpyStrDictI64) {
     }
 }
 
+/// Consumes an owned `OxpyStrDictI64` returned from JIT code into a Rust `HashMap<String, i64>`.
+///
+/// # Safety
+/// `dict` must be a valid non-null pointer returned by `oxpy_rt_str_dict_new` and not yet freed.
+pub unsafe fn str_dict_into_map(dict: *mut OxpyStrDictI64) -> HashMap<String, i64> {
+    assert!(!dict.is_null(), "null str dict pointer in str_dict_into_map");
+    unsafe { Box::from_raw(dict) }.0
+}
+
 pub fn dict_new() -> *mut OxpyDictI64 {
     Box::into_raw(Box::new(OxpyDictI64(HashMap::new())))
 }
@@ -442,6 +451,13 @@ mod tests {
             assert_eq!(oxpy_rt_str_dict_get(sd, k2.as_ptr(), k2.len()), 20);
             oxpy_rt_str_dict_free(sd);
             oxpy_rt_str_dict_free(std::ptr::null_mut());
+
+            let sd2 = oxpy_rt_str_dict_new();
+            let k = "owned";
+            oxpy_rt_str_dict_set(sd2, k.as_ptr(), k.len(), 77);
+            let map = str_dict_into_map(sd2);
+            assert_eq!(map.get("owned").copied(), Some(77));
+            assert_eq!(map.len(), 1);
         }
     }
 
