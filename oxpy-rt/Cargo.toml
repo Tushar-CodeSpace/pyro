@@ -1,0 +1,7 @@
+[package]
+name = "oxpy-rt"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal std-only C-ABI runtime helpers for Stage-2 Oxpy backends"
+
+# Zero external dependencies (std only).

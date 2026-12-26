@@ -1,6 +1,9 @@
 # Stage-2 Backend Integration Plan
 
-This repository currently ships the Stage-1 `std`-only compiler crate `oxpyc` (`oxpyc/Cargo.toml`). No `oxpy-backend-cranelift` or `oxpy-rt` crate exists in this checkout.
+`oxpyc` (`oxpyc/Cargo.toml`) remains strictly `std`-only with zero external dependencies. Stage-2 Cranelift lowering lives in separate crates outside `oxpyc`:
+
+- **`oxpy-rt`** (`oxpy-rt/Cargo.toml`, `std`-only): Minimal C-ABI runtime helpers (`RUNTIME_ABI_VERSION`, `oxpy_rt_floor_div_i64`, `oxpy_rt_mod_i64`) matching Python sign rules across all four quadrants.
+- **`oxpy-backend-cranelift`** (`oxpy-backend-cranelift/Cargo.toml`): Slice-0 Cranelift `0.139.1` JIT backend consuming `oxpyc`'s crate-root re-exports and linking `oxpy-rt` helpers for pure `i64` arithmetic, `if`/`elif`/`else`, and `return`.
 
 ## Shared Contract Surface
 
