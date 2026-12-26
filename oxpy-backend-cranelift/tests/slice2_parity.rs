@@ -80,7 +80,7 @@ def grid_sum(n: int) -> int:
 }
 
 #[test]
-fn cranelift_str_dict_matches_python3() {
+fn cranelift_str_dict_matches_oxpyc_and_python3() {
     let src = "\
 def str_map_score(delta: int) -> int:
     scores: dict[str, int] = {\"alpha\": 10, \"beta\": 20}
@@ -88,26 +88,24 @@ def str_map_score(delta: int) -> int:
     scores[\"alpha\"] += 5
     return scores[\"alpha\"] + scores[\"beta\"] + scores[\"gamma\"] + len(scores)
 ";
-    let jit = compile_i64_slice(Path::new("str_dict.py"), src)
-        .expect("Cranelift str dict compile should succeed");
-    let cases: &[i64] = &[0, 4, -3, 12];
-    let jit_results: Vec<i64> = cases
-        .iter()
-        .map(|&d| jit.call_i64("str_map_score", &[d]).expect("JIT call"))
-        .collect();
+    assert_three_way_parity(src, "str_map_score", &[0, 4, -3, 12]);
+}
 
-    let py_driver = format!("{src}\nfor d in {cases:?}:\n    print(str_map_score(d))\n");
-    let py_out = Command::new("python3")
-        .args(["-c", &py_driver])
-        .output()
-        .expect("run python3");
-    assert!(py_out.status.success());
-    let py_results: Vec<i64> = String::from_utf8_lossy(&py_out.stdout)
-        .lines()
-        .map(|l| l.trim().parse().expect("int"))
-        .collect();
-    assert_eq!(jit_results, py_results);
-    assert_eq!(jit_results, vec![38, 42, 35, 50]);
+#[test]
+fn cranelift_return_str_dict_transfers_ownership_without_double_free() {
+    let src = "\
+def make_scores(delta: int) -> dict[str, int]:
+    other: list[int] = [1, 2, 3]
+    scores: dict[str, int] = {\"base\": 10}
+    scores[\"adjusted\"] = delta + len(other)
+    return scores
+";
+    let jit = compile_i64_slice(Path::new("ret_str_dict.py"), src)
+        .expect("Cranelift return str dict compile should succeed");
+    let map = jit.call_str_dict("make_scores", &[7]).expect("call_str_dict");
+    assert_eq!(map.get("base").copied(), Some(10));
+    assert_eq!(map.get("adjusted").copied(), Some(10));
+    assert_eq!(map.len(), 2);
 }
 
 #[test]

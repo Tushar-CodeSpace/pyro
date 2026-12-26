@@ -18,8 +18,10 @@ Oxpy reports errors with exact `file:line:col` spans before invoking `rustc` whe
 
 ### `RES002` - Module Not Found
 
-- **Cause:** An imported module or relative target does not resolve to a `.py` file or package `__init__.py`.
-- **Fix:** Confirm the file path relative to the importing package or project root, or ensure `__init__.py` exists for package imports.
+- **Cause:** An imported module or relative target does not resolve to a `.py` file or package `__init__.py`. Common when dogfooding existing Python utilities that import CPython stdlib modules such as `os`, `sys`, `json`, or `re` (not yet mapped in Oxpy).
+- **Fix:** Confirm the file path relative to the importing package or project root, ensure `__init__.py` exists for package imports, or run stdlib-dependent utilities with `python3`.
+
+*(Dogfooding note: on direct calls like `eval(arg)`, `RES001` currently emits twice because `check_forbidden_expr` checks both `Expr::Call` and the child `Expr::Ident` callee during recursion. `--compat` still reports the exact span and writes no partial binary.)*
 
 ### `RES003` - Failed to Read Module
 

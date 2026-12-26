@@ -50,8 +50,8 @@ Isolated Cranelift `0.139.1` JIT backend implementing slices 0, 1, and 2:
 - Links `oxpy_rt_floor_div_i64`, `oxpy_rt_mod_i64`, `oxpy_rt_list_*`, `oxpy_rt_dict_*`, and `oxpy_rt_str_dict_*` into `JITBuilder`.
 - Lowers pure `i64` functions (0..=2 args, literals, locals, `=`/`+=`/`-=`/`*=`/`/=`/`%=`, `+`/`-`/`*`/`//`/`%`, comparisons, `and`/`or`/`not`, `if`/`elif`/`else`, nested `while` loops with `break`/`continue`, conditional expressions, `return`, `pass`).
 - Lowers local opaque `list[int]`, `dict[int, int]`, and `dict[str, int]` (string-literal keys via anonymous read-only `JITModule` data segments), frees live handles on exit and before reassignment, transfers ownership cleanly on `return list_var` (no double-free), and rejects container-to-container aliasing loudly.
-- Exposes `call_i64` and safe `call_i64_list` (returning `Vec<i64>`).
-- Verified by 3-way differential parity tests against Stage-1 `oxpyc` and `python3` (nested `while`, `list[int]`, `dict[int, int]`, early returns), plus 2-way parity against `python3` for `dict[str, int]` (Stage-1 `oxpyc` currently maps `str` annotations to `String` while lowering string literals as `&str`, so `dict[str, int]` literals require `String::from(...)` in `oxpyc`).
+- Exposes `call_i64`, safe `call_i64_list` (returning `Vec<i64>`), and safe `call_str_dict` (returning `HashMap<String, i64>`), transferring container ownership symmetrically via `emit_frees_except`.
+- Verified by 3-way differential parity tests against Stage-1 `oxpyc` and `python3` across `i64` branching, `//`/`%`, `while`/`break`/`continue`, nested `while`, `list[int]`, `dict[int, int]`, and `dict[str, int]`.
 - Tested in CI via the path-gated / `workflow_dispatch` `stage2` job in `.github/workflows/ci.yml` so the default `verify` job stays fast.
 
 ## `.oxpy-cache/` v2 Wire Format

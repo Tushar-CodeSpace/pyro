@@ -30,7 +30,7 @@ Any other top-level `if` statement or imperative guard body fails with `PAR010`.
 ## Containers and `len()`
 
 - **Lists (`list[T]`):** indexing `nums[i]` lowers to `Vec` indexing (`usize`).
-- **Dicts (`dict[K, V]`):** literals (`{0: 10, 1: 20}` or `{}`), subscript read (`d[k]`), subscript write (`d[k] = v`), and compound subscript update (`d[k] += v`) lower to `HashMap` operations when the target is tracked as a dict.
+- **Dicts (`dict[K, V]`):** literals (`{0: 10, 1: 20}`, `{"ok": 0, "warn": 0}`, or `{}`), subscript read (`d[k]`), subscript write (`d[k] = v`), and compound subscript update (`d[k] += v`) lower to `HashMap` operations when the target is tracked as a dict. In `.py` mode, string literal keys on `dict[str, V]` are coerced with `String::from(...)` on literal init and write, matching `oxpy-backend-cranelift` and `python3`.
 - **`len(x)` width rule:** In `.py` mode, `len(x)` returns `int` (`i64`), so `len(nums) + 1`, `i < len(counts)`, and `n: int = len(nums)` work without casts. Calling the Rust method `.len()` directly returns `usize`. Mixing `i64` and `usize` in annotations, assignments, binary operators, comparisons, or `return` statements triggers `RES013` before `rustc` runs.
 
 ## Imports and Packages

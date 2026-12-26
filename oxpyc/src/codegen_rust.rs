@@ -51,6 +51,7 @@ struct Emitter {
     indent: usize,
     line_map: CodegenLineMap,
     dict_vars: HashSet<String>,
+    str_dict_vars: HashSet<String>,
 }
 
 impl Emitter {
@@ -61,6 +62,7 @@ impl Emitter {
             indent: 0,
             line_map: CodegenLineMap::new(),
             dict_vars: HashSet::new(),
+            str_dict_vars: HashSet::new(),
         }
     }
 
@@ -68,6 +70,14 @@ impl Emitter {
         match expr {
             Expr::Ident(name, _) => self.dict_vars.contains(name),
             Expr::Dict { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn is_str_dict_expr(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Ident(name, _) => self.str_dict_vars.contains(name),
+            Expr::Dict { entries, .. } => is_str_dict_entries(entries),
             _ => false,
         }
     }
@@ -234,11 +244,16 @@ impl Emitter {
                 self.indent += 1;
                 let mut locals = HashSet::new();
                 let saved_dicts = self.dict_vars.clone();
+                let saved_str_dicts = self.str_dict_vars.clone();
                 self.dict_vars.clear();
+                self.str_dict_vars.clear();
                 for p in &m.params {
                     locals.insert(p.name.clone());
                     if p.ty.as_ref().is_some_and(is_dict_type) {
                         self.dict_vars.insert(p.name.clone());
+                    }
+                    if p.ty.as_ref().is_some_and(is_str_dict_type) {
+                        self.str_dict_vars.insert(p.name.clone());
                     }
                 }
                 let dummy_mod = IrModule {
@@ -252,6 +267,7 @@ impl Emitter {
                 };
                 self.emit_block(body, &dummy_mod, &mut locals, false);
                 self.dict_vars = saved_dicts;
+                self.str_dict_vars = saved_str_dicts;
                 self.indent -= 1;
                 self.line("}", m.span);
             } else {
@@ -327,15 +343,21 @@ impl Emitter {
         self.line(&format!("{vis}fn {}{tp}({params}){ret} {{", f.name), f.span);
         self.indent += 1;
         let saved_dicts = self.dict_vars.clone();
+        let saved_str_dicts = self.str_dict_vars.clone();
         self.dict_vars.clear();
+        self.str_dict_vars.clear();
         for p in &f.params {
             locals.insert(p.name.clone());
             if p.ty.as_ref().is_some_and(is_dict_type) {
                 self.dict_vars.insert(p.name.clone());
             }
+            if p.ty.as_ref().is_some_and(is_str_dict_type) {
+                self.str_dict_vars.insert(p.name.clone());
+            }
         }
         self.emit_block(&f.body, module, locals, false);
         self.dict_vars = saved_dicts;
+        self.str_dict_vars = saved_str_dicts;
         self.indent -= 1;
         self.line("}", f.span);
         self.line("", f.span);
@@ -414,6 +436,13 @@ impl Emitter {
                     .map(|t| format!(": {}", self.fmt_type(t)))
                     .unwrap_or_default();
                 let val_str = self.fmt_expr(value, module);
+                let val_str = if ty.as_ref().is_some_and(is_str_dict_type)
+                    && let Expr::Dict { entries, .. } = value
+                {
+                    self.fmt_dict_lit(entries, module, true)
+                } else {
+                    val_str
+                };
                 let coerced = maybe_coerce_string_lit(value, ty.as_ref(), val_str);
                 self.line(&format!("let {mut_kw}{name}{ty_ann} = {coerced};"), *span);
                 locals.insert(name.clone());
@@ -421,6 +450,11 @@ impl Emitter {
                     self.dict_vars.insert(name.clone());
                 } else {
                     self.dict_vars.remove(name);
+                }
+                if ty.as_ref().is_some_and(is_str_dict_type) || is_str_dict_value_expr(value) {
+                    self.str_dict_vars.insert(name.clone());
+                } else {
+                    self.str_dict_vars.remove(name);
                 }
             }
             Stmt::Assign {
@@ -444,6 +478,11 @@ impl Emitter {
                     } else {
                         self.dict_vars.remove(name);
                     }
+                    if is_str_dict_value_expr(value) {
+                        self.str_dict_vars.insert(name.clone());
+                    } else {
+                        self.str_dict_vars.remove(name);
+                    }
                     return;
                 }
                 if let Expr::Ident(name, _) = target
@@ -454,6 +493,11 @@ impl Emitter {
                     } else {
                         self.dict_vars.remove(name);
                     }
+                    if is_str_dict_value_expr(value) {
+                        self.str_dict_vars.insert(name.clone());
+                    } else {
+                        self.str_dict_vars.remove(name);
+                    }
                 }
                 if let Expr::Index { object, index, .. } = target
                     && self.is_dict_expr(object)
@@ -462,7 +506,14 @@ impl Emitter {
                     let idx = self.fmt_expr(index, module);
                     let rhs = self.fmt_expr(value, module);
                     if *op == AssignOp::Assign {
-                        self.line(&format!("{obj}.insert({idx}, {rhs});"), *span);
+                        let insert_key = if self.is_str_dict_expr(object)
+                            && matches!(index.as_ref(), Expr::Str(_, _))
+                        {
+                            format!("String::from({idx})")
+                        } else {
+                            idx
+                        };
+                        self.line(&format!("{obj}.insert({insert_key}, {rhs});"), *span);
                     } else {
                         let key_ref = format_dict_key_ref(index, &idx);
                         let op_str = assign_op_str(*op);
@@ -838,21 +889,7 @@ impl Emitter {
                 }
             }
             Expr::Dict { entries, .. } => {
-                if entries.is_empty() {
-                    "std::collections::HashMap::new()".to_string()
-                } else {
-                    let pairs: Vec<String> = entries
-                        .iter()
-                        .map(|(k, v)| {
-                            format!(
-                                "({}, {})",
-                                self.fmt_expr(k, module),
-                                self.fmt_expr(v, module)
-                            )
-                        })
-                        .collect();
-                    format!("std::collections::HashMap::from([{}])", pairs.join(", "))
-                }
+                self.fmt_dict_lit(entries, module, is_str_dict_entries(entries))
             }
             Expr::Range {
                 start,
@@ -897,6 +934,31 @@ impl Emitter {
             Expr::Closure { params, body, .. } => {
                 format!("|{}| {}", params.join(", "), self.fmt_expr(body, module))
             }
+        }
+    }
+
+    fn fmt_dict_lit(
+        &self,
+        entries: &[(Expr, Expr)],
+        module: &IrModule,
+        coerce_str_keys: bool,
+    ) -> String {
+        if entries.is_empty() {
+            "std::collections::HashMap::new()".to_string()
+        } else {
+            let pairs: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| {
+                    let ks = self.fmt_expr(k, module);
+                    let key = if coerce_str_keys && matches!(k, Expr::Str(_, _)) {
+                        format!("String::from({ks})")
+                    } else {
+                        ks
+                    };
+                    format!("({key}, {})", self.fmt_expr(v, module))
+                })
+                .collect();
+            format!("std::collections::HashMap::from([{}])", pairs.join(", "))
         }
     }
 
@@ -1005,6 +1067,31 @@ fn is_dict_type(ty: &TypeExpr) -> bool {
             .is_some_and(|name| matches!(name.as_str(), "Dict" | "dict" | "Map" | "HashMap")),
         _ => false,
     }
+}
+
+fn is_str_dict_type(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Named { path, args, .. } => {
+            path.last()
+                .is_some_and(|name| matches!(name.as_str(), "Dict" | "dict" | "Map" | "HashMap"))
+                && args.first().is_some_and(|k| {
+                    matches!(
+                        k,
+                        TypeExpr::Named { path: kp, args: ka, .. }
+                            if ka.is_empty() && kp.last().is_some_and(|n| n == "str" || n == "String")
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_str_dict_entries(entries: &[(Expr, Expr)]) -> bool {
+    entries.first().is_some_and(|(k, _)| matches!(k, Expr::Str(_, _)))
+}
+
+fn is_str_dict_value_expr(expr: &Expr) -> bool {
+    matches!(expr, Expr::Dict { entries, .. } if is_str_dict_entries(entries))
 }
 
 fn is_dict_value_expr(expr: &Expr) -> bool {
