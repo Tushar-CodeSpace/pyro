@@ -8,6 +8,10 @@ use crate::ir::{BindingKey, IrModule, IrProgram};
 use crate::resolver::{FORBIDDEN_BUILTINS, find_forbidden_in_raw_expr};
 use crate::span::{Diagnostic, Span};
 
+/// Version of the shared Stage-1 / Stage-2 structural verifier contract.
+/// Bump whenever `VER001`-`VER006` rules change so cached artifacts invalidate.
+pub const VERIFIER_CONTRACT_VERSION: u32 = 1;
+
 /// Validates structural invariants across the root module and all imported modules.
 pub fn verify_program(ir: &IrProgram) -> Result<(), Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();

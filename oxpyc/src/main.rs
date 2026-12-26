@@ -1,21 +1,8 @@
-mod ast;
-mod cache;
-mod codegen_rust;
-mod driver;
-mod fmt;
-mod ir;
-mod ir_verify;
-mod json;
-mod lexer;
-mod parser;
-mod resolver;
-mod span;
-
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use driver::{CommandMode, CompileOptions, execute};
-use fmt::format_targets;
+use oxpyc::driver::{CommandMode, CompileOptions, execute};
+use oxpyc::fmt::format_targets;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

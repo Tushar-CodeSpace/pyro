@@ -1,0 +1,39 @@
+struct Frame:
+    width: int
+    height: int
+    title: str
+
+
+enum BorderStyle:
+    Single
+    Double
+    Rounded(int)
+
+
+impl Frame:
+    pub def new(width: int, height: int, title: str) -> Frame:
+        return Frame { width: width, height: height, title: title }
+
+    pub def area(self) -> int:
+        return self.width * self.height
+
+
+def border_cost(style: BorderStyle) -> int:
+    match style:
+        case BorderStyle.Single:
+            return 1
+        case BorderStyle.Double:
+            return 2
+        case BorderStyle.Rounded(radius):
+            return radius
+
+
+def main():
+    total = 0
+    for i in range(0, 50000):
+        # Allocate and drop an owned String title inside the loop body on every iteration.
+        let title: str = f"frame-{i % 100}"
+        let frame = Frame.new(80 + (i % 40), 24 + (i % 12), title)
+        let style = BorderStyle.Rounded(i % 5)
+        total += frame.area() + border_cost(style) + (len(frame.title) as int)
+    print(total)

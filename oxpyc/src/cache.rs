@@ -10,8 +10,28 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+use crate::ir_verify::VERIFIER_CONTRACT_VERSION;
+
 const MAGIC: &[u8; 7] = b"OXPYBC\0";
-const FORMAT_VERSION: u32 = 2;
+/// Public wire format version shared across Stage-1 and Stage-2 backends.
+pub const CACHE_FORMAT_VERSION: u32 = 2;
+
+/// Identifies which lowering backend produced a cached artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BackendKind {
+    RustcStage1 = 0,
+    CraneliftStage2 = 1,
+}
+
+impl BackendKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BackendKind::RustcStage1 => "rustc-stage1",
+            BackendKind::CraneliftStage2 => "cranelift-stage2",
+        }
+    }
+}
 
 /// Computes deterministic FNV-1a 64-bit hash of raw bytes.
 pub fn content_hash(bytes: &[u8]) -> u64 {
@@ -35,16 +55,22 @@ fn rustc_version_text() -> &'static str {
     })
 }
 
-/// Computes a deterministic toolchain fingerprint from explicit env values
-/// so unit tests can verify sensitivity without mutating process env vars.
-pub fn toolchain_fingerprint_with_env(
+/// Computes a deterministic toolchain fingerprint from explicit backend and env values
+/// so unit tests and Stage-2 backends share one contract.
+pub fn toolchain_fingerprint_with_backend(
+    backend: BackendKind,
     rustflags: Option<&str>,
     encoded_rustflags: Option<&str>,
     target: Option<&str>,
+    target_isa: Option<&str>,
 ) -> u64 {
     let mut raw = String::new();
     raw.push_str("oxpyc:");
     raw.push_str(env!("CARGO_PKG_VERSION"));
+    raw.push_str("\nverifier:");
+    raw.push_str(&VERIFIER_CONTRACT_VERSION.to_string());
+    raw.push_str("\nbackend:");
+    raw.push_str(backend.as_str());
     raw.push('\n');
     raw.push_str(rustc_version_text());
     raw.push_str("\nRUSTFLAGS=");
@@ -53,16 +79,41 @@ pub fn toolchain_fingerprint_with_env(
     raw.push_str(encoded_rustflags.unwrap_or(""));
     raw.push_str("\nTARGET=");
     raw.push_str(target.unwrap_or(""));
+    raw.push_str("\nOXPY_TARGET_ISA=");
+    raw.push_str(target_isa.unwrap_or(""));
     source_hash(&raw)
 }
 
+/// Computes a Stage-1 toolchain fingerprint from explicit env values.
+pub fn toolchain_fingerprint_with_env(
+    rustflags: Option<&str>,
+    encoded_rustflags: Option<&str>,
+    target: Option<&str>,
+) -> u64 {
+    toolchain_fingerprint_with_backend(
+        BackendKind::RustcStage1,
+        rustflags,
+        encoded_rustflags,
+        target,
+        None,
+    )
+}
+
 /// Returns a deterministic fingerprint for the active `oxpyc` + `rustc` toolchain
-/// and build-affecting environment variables (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `TARGET`).
+/// and build-affecting environment variables (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`,
+/// `TARGET`, and `OXPY_TARGET_ISA`).
 pub fn toolchain_fingerprint() -> u64 {
     let rustflags = env::var("RUSTFLAGS").ok();
     let encoded = env::var("CARGO_ENCODED_RUSTFLAGS").ok();
     let target = env::var("TARGET").ok();
-    toolchain_fingerprint_with_env(rustflags.as_deref(), encoded.as_deref(), target.as_deref())
+    let target_isa = env::var("OXPY_TARGET_ISA").ok();
+    toolchain_fingerprint_with_backend(
+        BackendKind::RustcStage1,
+        rustflags.as_deref(),
+        encoded.as_deref(),
+        target.as_deref(),
+        target_isa.as_deref(),
+    )
 }
 
 pub struct CacheKeyPaths {
@@ -88,7 +139,7 @@ pub fn encode_meta(
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&CACHE_FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&entry_hash.to_le_bytes());
     out.extend_from_slice(&toolchain_hash.to_le_bytes());
     out.push(if debug { 1 } else { 0 });
@@ -121,7 +172,7 @@ pub fn decode_meta(bytes: &[u8]) -> Result<(u64, u64, bool, Vec<(PathBuf, u64)>)
         return Err("invalid cache magic".into());
     }
     let ver = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap());
-    if ver != FORMAT_VERSION {
+    if ver != CACHE_FORMAT_VERSION {
         return Err(format!("cache version mismatch: {ver}"));
     }
     let entry_hash = u64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
@@ -264,5 +315,33 @@ mod tests {
             with_rf,
             toolchain_fingerprint_with_env(Some("-C opt-level=2"), None, None)
         );
+    }
+
+    #[test]
+    fn toolchain_fingerprint_sensitive_to_backend_and_isa() {
+        let stage1 = toolchain_fingerprint_with_backend(
+            BackendKind::RustcStage1,
+            None,
+            None,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("baseline"),
+        );
+        let stage2 = toolchain_fingerprint_with_backend(
+            BackendKind::CraneliftStage2,
+            None,
+            None,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("baseline"),
+        );
+        let stage2_avx = toolchain_fingerprint_with_backend(
+            BackendKind::CraneliftStage2,
+            None,
+            None,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("x86-64-v3"),
+        );
+        assert_ne!(stage1, stage2);
+        assert_ne!(stage2, stage2_avx);
+        assert_ne!(stage1, stage2_avx);
     }
 }

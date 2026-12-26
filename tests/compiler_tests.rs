@@ -444,3 +444,89 @@ fn oxpy_cache_invalidates_on_rustflags_change() {
 
     let _ = fs::remove_dir_all(file.parent().unwrap());
 }
+
+#[test]
+fn shared_contract_exposes_verifier_and_cache_constants() {
+    assert_eq!(oxpyc::ir_verify::VERIFIER_CONTRACT_VERSION, 1);
+    assert_eq!(oxpyc::cache::CACHE_FORMAT_VERSION, 2);
+    assert!(oxpyc::resolver::FORBIDDEN_BUILTINS.contains(&"eval"));
+    assert!(oxpyc::resolver::FORBIDDEN_BUILTINS.contains(&"locals"));
+
+    let s1 = oxpyc::cache::toolchain_fingerprint_with_backend(
+        oxpyc::cache::BackendKind::RustcStage1,
+        None,
+        None,
+        Some("x86_64-unknown-linux-gnu"),
+        Some("baseline"),
+    );
+    let s2 = oxpyc::cache::toolchain_fingerprint_with_backend(
+        oxpyc::cache::BackendKind::CraneliftStage2,
+        None,
+        None,
+        Some("x86_64-unknown-linux-gnu"),
+        Some("baseline"),
+    );
+    assert_ne!(s1, s2);
+}
+
+#[test]
+fn frame_parse_and_workers_compile_and_run_cleanly() {
+    let fp = run_oxpy(&["run", "benchmarks/frame_parse.oxp"]);
+    assert!(
+        fp.status.success(),
+        "frame_parse failed:\n{}",
+        String::from_utf8_lossy(&fp.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&fp.stdout).trim().is_empty());
+
+    let wk = run_oxpy(&["run", "benchmarks/workers.oxp"]);
+    assert!(
+        wk.status.success(),
+        "workers failed:\n{}",
+        String::from_utf8_lossy(&wk.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&wk.stdout).trim().is_empty());
+}
+
+#[test]
+fn loop_drop_and_closure_trait_enum_lowering() {
+    let src = "\
+enum Op:
+    Add(int)
+    Scale(int)
+
+trait Apply:
+    def apply(self, x: int) -> int
+
+struct Rule:
+    op: Op
+
+impl Apply for Rule:
+    def apply(self, x: int) -> int:
+        match self.op:
+            case Op.Add(n):
+                return x + n
+            case Op.Scale(n):
+                return x * n
+
+def main():
+    let mut acc = 0
+    for i in range(0, 500):
+        let label = f\"item-{i}\"
+        let rule = Rule { op: Op.Add(len(label) as int) }
+        acc += rule.apply(i)
+    let offset = 10
+    let bump = lambda v: v + offset
+    print(bump(acc))
+";
+    let file = temp_oxp_file("closure_trait_enum.oxp", src);
+    let out = run_oxpy(&["run", file.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "expected success, got:\n{stderr}");
+    // Verify exact value: sum(i + len(f"item-{i}") for i in 0..500) + 10
+    // len: 0..10 -> 6 (10), 10..100 -> 7 (90), 100..500 -> 8 (400) => 60+630+3200 = 3890
+    // sum(0..500) = 124750; total = 124750 + 3890 + 10 = 128650
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "128650");
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
