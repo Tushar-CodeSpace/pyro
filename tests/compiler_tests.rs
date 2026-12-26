@@ -1462,3 +1462,148 @@ if __name__ == \"__main__\":
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn py_math_shim_edge_cases_and_guards() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("oxpy_math_edge_{}_{stamp}", std::process::id()));
+    fs::create_dir_all(&root).expect("create math edge dir");
+
+    // 1. IEEE 754 and exact i64-boundary cases that match python3.
+    let parity_py = root.join("edge_parity.py");
+    fs::write(
+        &parity_py,
+        "\
+import math
+
+def main():
+    nan: float = 0.0 / 0.0
+    pos_inf: float = 1.0 / 0.0
+    neg_inf: float = -1.0 / 0.0
+    neg_zero: float = -0.0
+
+    # sqrt preserves NaN, +inf, +0.0, and -0.0 (verified via reciprocal sign).
+    print(1 if math.sqrt(nan) != math.sqrt(nan) else 0)
+    print(math.sqrt(pos_inf))
+    print(1 if (1.0 / math.sqrt(neg_zero)) < 0.0 else 0)
+    print(1 if math.fabs(nan) != math.fabs(nan) else 0)
+    print(math.fabs(pos_inf))
+    print(math.fabs(neg_inf))
+    print(1 if (1.0 / math.fabs(neg_zero)) > 0.0 else 0)
+    print(math.floor(neg_zero))
+    print(math.ceil(neg_zero))
+    print(math.trunc(neg_zero))
+    # Exact representable i64 extremes in f64: -2^63 and 2^63 - 1024.
+    print(math.floor(-9223372036854775808.0))
+    print(math.ceil(9223372036854774784.0))
+    print(math.trunc(-9223372036854775808.0))
+
+if __name__ == \"__main__\":
+    main()
+",
+    )
+    .expect("write edge_parity.py");
+
+    let ox_out = run_oxpy(&["run", parity_py.to_str().unwrap()]);
+    assert!(
+        ox_out.status.success(),
+        "oxpy edge_parity failed:\n{}",
+        String::from_utf8_lossy(&ox_out.stderr)
+    );
+    let ox_stdout = String::from_utf8_lossy(&ox_out.stdout);
+    let expected = [
+        "1",
+        "inf",
+        "1",
+        "1",
+        "inf",
+        "inf",
+        "1",
+        "0",
+        "0",
+        "0",
+        "-9223372036854775808",
+        "9223372036854774784",
+        "-9223372036854775808",
+    ]
+    .join("\n");
+    assert_eq!(ox_stdout.trim(), expected);
+
+    // Confirm parity against python3 for the same script (replacing 1.0/0.0 literals with float()).
+    let py_cmp = root.join("edge_parity_py3.py");
+    fs::write(
+        &py_cmp,
+        "\
+import math
+
+nan = float('nan')
+pos_inf = float('inf')
+neg_inf = float('-inf')
+neg_zero = -0.0
+
+print(1 if math.sqrt(nan) != math.sqrt(nan) else 0)
+print(math.sqrt(pos_inf))
+print(1 if math.copysign(1.0, math.sqrt(neg_zero)) < 0.0 else 0)
+print(1 if math.fabs(nan) != math.fabs(nan) else 0)
+print(math.fabs(pos_inf))
+print(math.fabs(neg_inf))
+print(1 if math.copysign(1.0, math.fabs(neg_zero)) > 0.0 else 0)
+print(math.floor(neg_zero))
+print(math.ceil(neg_zero))
+print(math.trunc(neg_zero))
+print(math.floor(-9223372036854775808.0))
+print(math.ceil(9223372036854774784.0))
+print(math.trunc(-9223372036854775808.0))
+",
+    )
+    .expect("write edge_parity_py3.py");
+    let py_out = Command::new("python3")
+        .arg(&py_cmp)
+        .output()
+        .expect("run python3 edge_parity_py3.py");
+    assert!(
+        py_out.status.success(),
+        "python3 failed:\n{}",
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+    assert_eq!(ox_stdout.trim(), String::from_utf8_lossy(&py_out.stdout).trim());
+
+    // 2. Runtime guard cases: must fail non-zero with matching Python exception names.
+    let guard_cases = [
+        ("floor_nan", "math.floor(0.0 / 0.0)", "ValueError"),
+        ("ceil_nan", "math.ceil(0.0 / 0.0)", "ValueError"),
+        ("trunc_nan", "math.trunc(0.0 / 0.0)", "ValueError"),
+        ("floor_pos_inf", "math.floor(1.0 / 0.0)", "OverflowError"),
+        ("ceil_neg_inf", "math.ceil(-1.0 / 0.0)", "OverflowError"),
+        ("trunc_pos_inf", "math.trunc(1.0 / 0.0)", "OverflowError"),
+        ("floor_large", "math.floor(1e30)", "OverflowError"),
+        ("ceil_2p63", "math.ceil(9223372036854775808.0)", "OverflowError"),
+        ("trunc_neg_large", "math.trunc(-1e30)", "OverflowError"),
+        ("sqrt_neg", "math.sqrt(-1.0)", "ValueError"),
+        ("sqrt_neg_inf", "math.sqrt(-1.0 / 0.0)", "ValueError"),
+    ];
+    for (name, expr, expected_err) in guard_cases {
+        let case_py = root.join(format!("{name}.py"));
+        fs::write(
+            &case_py,
+            format!("import math\n\ndef main():\n    print({expr})\n\nif __name__ == \"__main__\":\n    main()\n"),
+        )
+        .unwrap();
+        let out = run_oxpy(&["run", case_py.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{name}: expected runtime failure ({expected_err}), got stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            stderr.contains(expected_err),
+            "{name}: expected '{expected_err}' in stderr, got:\n{stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
