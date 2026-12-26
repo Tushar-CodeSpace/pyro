@@ -6,7 +6,8 @@ use std::collections::HashMap;
 
 /// Version of the `oxpy-rt` C-ABI contract consumed by Stage-2 backends.
 /// v2 adds opaque `list[i64]` and `dict[i64, i64]` heap-container helpers.
-pub const RUNTIME_ABI_VERSION: u32 = 2;
+/// v3 adds opaque `dict[str, i64]` (`OxpyStrDictI64`) and `list_into_vec`.
+pub const RUNTIME_ABI_VERSION: u32 = 3;
 
 /// Python floor division (`a // b`) rounding toward negative infinity.
 pub fn floor_div_i64(a: i64, b: i64) -> i64 {
@@ -107,6 +108,66 @@ pub unsafe fn list_len(list: *const OxpyListI64) -> i64 {
 pub unsafe fn list_free(list: *mut OxpyListI64) {
     if !list.is_null() {
         drop(unsafe { Box::from_raw(list) });
+    }
+}
+
+/// Consumes an owned `OxpyListI64` returned from JIT code into a Rust `Vec<i64>`.
+///
+/// # Safety
+/// `list` must be a valid non-null pointer returned by `oxpy_rt_list_new` and not yet freed.
+pub unsafe fn list_into_vec(list: *mut OxpyListI64) -> Vec<i64> {
+    assert!(!list.is_null(), "null list pointer in list_into_vec");
+    unsafe { Box::from_raw(list) }.0
+}
+
+/// Opaque heap-allocated `dict[str, int]` (`HashMap<String, i64>`) for Stage-2 backends.
+pub struct OxpyStrDictI64(HashMap<String, i64>);
+
+unsafe fn read_utf8_key<'a>(key_ptr: *const u8, key_len: usize) -> &'a str {
+    if key_len == 0 {
+        return "";
+    }
+    assert!(!key_ptr.is_null(), "null string key pointer in oxpy-rt");
+    let bytes = unsafe { std::slice::from_raw_parts(key_ptr, key_len) };
+    std::str::from_utf8(bytes).expect("invalid UTF-8 string key in oxpy-rt")
+}
+
+pub fn str_dict_new() -> *mut OxpyStrDictI64 {
+    Box::into_raw(Box::new(OxpyStrDictI64(HashMap::new())))
+}
+
+/// # Safety
+/// `dict` must be valid and non-null; `key_ptr` must be valid for `key_len` bytes of UTF-8.
+pub unsafe fn str_dict_set(dict: *mut OxpyStrDictI64, key_ptr: *const u8, key_len: usize, value: i64) {
+    assert!(!dict.is_null(), "null str dict pointer in oxpy_rt_str_dict_set");
+    let key = unsafe { read_utf8_key(key_ptr, key_len) };
+    unsafe { (*dict).0.insert(key.to_string(), value) };
+}
+
+/// # Safety
+/// `dict` must be valid and non-null; `key_ptr` must be valid for `key_len` bytes of UTF-8.
+pub unsafe fn str_dict_get(dict: *const OxpyStrDictI64, key_ptr: *const u8, key_len: usize) -> i64 {
+    assert!(!dict.is_null(), "null str dict pointer in oxpy_rt_str_dict_get");
+    let key = unsafe { read_utf8_key(key_ptr, key_len) };
+    let map = unsafe { &(*dict).0 };
+    match map.get(key) {
+        Some(&v) => v,
+        None => panic!("KeyError: key '{key}' not found in dict"),
+    }
+}
+
+/// # Safety
+/// `dict` must be valid and non-null.
+pub unsafe fn str_dict_len(dict: *const OxpyStrDictI64) -> i64 {
+    assert!(!dict.is_null(), "null str dict pointer in oxpy_rt_str_dict_len");
+    unsafe { (*dict).0.len() as i64 }
+}
+
+/// # Safety
+/// `dict` must be either null or a valid pointer returned by `oxpy_rt_str_dict_new`, freed at most once.
+pub unsafe fn str_dict_free(dict: *mut OxpyStrDictI64) {
+    if !dict.is_null() {
+        drop(unsafe { Box::from_raw(dict) });
     }
 }
 
@@ -220,6 +281,48 @@ pub unsafe extern "C" fn oxpy_rt_dict_free(dict: *mut OxpyDictI64) {
     unsafe { dict_free(dict) };
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn oxpy_rt_str_dict_new() -> *mut OxpyStrDictI64 {
+    str_dict_new()
+}
+
+/// # Safety
+/// See [`str_dict_set`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxpy_rt_str_dict_set(
+    dict: *mut OxpyStrDictI64,
+    key_ptr: *const u8,
+    key_len: usize,
+    value: i64,
+) {
+    unsafe { str_dict_set(dict, key_ptr, key_len, value) };
+}
+
+/// # Safety
+/// See [`str_dict_get`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxpy_rt_str_dict_get(
+    dict: *const OxpyStrDictI64,
+    key_ptr: *const u8,
+    key_len: usize,
+) -> i64 {
+    unsafe { str_dict_get(dict, key_ptr, key_len) }
+}
+
+/// # Safety
+/// See [`str_dict_len`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxpy_rt_str_dict_len(dict: *const OxpyStrDictI64) -> i64 {
+    unsafe { str_dict_len(dict) }
+}
+
+/// # Safety
+/// See [`str_dict_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxpy_rt_str_dict_free(dict: *mut OxpyStrDictI64) {
+    unsafe { str_dict_free(dict) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,5 +420,36 @@ mod tests {
     fn dict_get_missing_panics() {
         let d = dict_new();
         let _ = unsafe { dict_get(d, 99) };
+    }
+
+    #[test]
+    fn str_dict_and_list_into_vec_roundtrip() {
+        unsafe {
+            let l = oxpy_rt_list_new();
+            oxpy_rt_list_push(l, 4);
+            oxpy_rt_list_push(l, 8);
+            assert_eq!(list_into_vec(l), vec![4, 8]);
+
+            let sd = oxpy_rt_str_dict_new();
+            assert_eq!(oxpy_rt_str_dict_len(sd), 0);
+            let k1 = "alpha";
+            let k2 = "beta";
+            oxpy_rt_str_dict_set(sd, k1.as_ptr(), k1.len(), 10);
+            oxpy_rt_str_dict_set(sd, k2.as_ptr(), k2.len(), 20);
+            oxpy_rt_str_dict_set(sd, k1.as_ptr(), k1.len(), 15);
+            assert_eq!(oxpy_rt_str_dict_len(sd), 2);
+            assert_eq!(oxpy_rt_str_dict_get(sd, k1.as_ptr(), k1.len()), 15);
+            assert_eq!(oxpy_rt_str_dict_get(sd, k2.as_ptr(), k2.len()), 20);
+            oxpy_rt_str_dict_free(sd);
+            oxpy_rt_str_dict_free(std::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "KeyError")]
+    fn str_dict_get_missing_panics() {
+        let sd = str_dict_new();
+        let k = "missing";
+        let _ = unsafe { str_dict_get(sd, k.as_ptr(), k.len()) };
     }
 }
