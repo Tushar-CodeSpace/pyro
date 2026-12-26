@@ -125,7 +125,11 @@ impl Emitter {
             Some("std" | "core" | "alloc")
         );
 
-        // Inline `.oxp` modules are already emitted as `pub mod <name> { ... }`.
+        // Inline local modules are already emitted at crate root as `pub mod <name> { ... }`.
+        // For `from . import helper`, sibling modules are directly visible via `use super::*;`.
+        if imp.relative_level > 0 && imp.module.is_empty() {
+            return;
+        }
         // Only emit `use` for Rust std imports, `from ... import ...`, or aliased imports.
         if !is_rust_std && imp.names.is_none() && imp.alias.is_none() {
             return;
@@ -139,12 +143,13 @@ impl Emitter {
             String::new()
         };
 
-        let mod_path = if imp.module.first().map(|s| s.as_str()) == Some("stdlib")
-            && imp.module.len() > 1
-        {
+        let mod_path = if is_rust_std {
+            imp.module.join("::")
+        } else if imp.module.first().map(|s| s.as_str()) == Some("stdlib") && imp.module.len() > 1 {
             imp.module[1..].join("::")
         } else {
-            imp.module.join("::")
+            // Flat emitted modules are keyed by leaf name (`pkg.sub` -> `pub mod sub`).
+            imp.module.last().cloned().unwrap_or_default()
         };
 
         if let Some(names) = &imp.names {
@@ -1207,6 +1212,13 @@ fn is_builtin_namespace(name: &str) -> bool {
 
 fn is_imported_module_name(name: &str, module: &IrModule) -> bool {
     module.symbols.imports.iter().any(|imp| {
+        if imp.relative_level > 0 && imp.module.is_empty() {
+            return imp.names.as_ref().is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|n| n.alias.as_deref().unwrap_or(n.name.as_str()) == name)
+            });
+        }
         if imp.names.is_some() {
             return false;
         }

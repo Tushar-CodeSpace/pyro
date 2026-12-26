@@ -60,6 +60,7 @@ fn run_compile(mode: CommandMode, args: &[String]) -> ExitCode {
     let mut keep_rs = false;
     let mut debug = false;
     let mut use_cache = false;
+    let mut compat = false;
     let mut run_args = Vec::new();
 
     let mut i = 0;
@@ -76,6 +77,8 @@ fn run_compile(mode: CommandMode, args: &[String]) -> ExitCode {
             debug = true;
         } else if arg == "--cache" {
             use_cache = true;
+        } else if arg == "--compat" || arg == "--fallback" {
+            compat = true;
         } else if arg == "-o" || arg == "--output" {
             i += 1;
             if let Some(val) = args.get(i) {
@@ -98,7 +101,7 @@ fn run_compile(mode: CommandMode, args: &[String]) -> ExitCode {
     }
 
     let Some(input_path) = input else {
-        eprintln!("error: missing input '.oxp' or '.py' file");
+        eprintln!("error: missing input '.py' file or project directory");
         print_usage();
         return ExitCode::FAILURE;
     };
@@ -111,6 +114,7 @@ fn run_compile(mode: CommandMode, args: &[String]) -> ExitCode {
         keep_rs,
         debug,
         use_cache,
+        compat,
         run_args,
     };
 
@@ -139,11 +143,11 @@ fn run_compile(mode: CommandMode, args: &[String]) -> ExitCode {
 }
 
 fn print_usage() {
-    println!("oxpy 0.1.0 - Oxpy (.oxp/.py) Stage-1 Compiler");
+    println!("oxpy 0.1.0 - Oxpy (.py) Static Native Compiler");
     println!();
     println!("USAGE:");
-    println!("  oxpy build <file.oxp|file.py> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [--cache]");
-    println!("  oxpy run   <file.oxp|file.py> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [--cache] [-- <args>...]");
-    println!("  oxpy check <file.oxp|file.py> [--emit-rs] [--keep-rs]");
+    println!("  oxpy build <entry.py|project_dir> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [--cache] [--compat]");
+    println!("  oxpy run   <entry.py|project_dir> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [--cache] [--compat] [-- <args>...]");
+    println!("  oxpy check <entry.py|project_dir> [--emit-rs] [--keep-rs] [--compat]");
     println!("  oxpy fmt   <file-or-dir>... [--check]");
 }

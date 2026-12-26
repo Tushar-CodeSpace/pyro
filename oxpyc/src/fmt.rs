@@ -24,7 +24,7 @@ pub fn format_targets(targets: &[PathBuf], check_only: bool) -> Result<(), Strin
         collect_oxp_files(target, &mut files)?;
     }
     if files.is_empty() {
-        return Err("no `.oxp` files found to format".to_string());
+        return Err("no '.py' files found to format".to_string());
     }
     files.sort();
 

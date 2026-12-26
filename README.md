@@ -1,92 +1,38 @@
-# Oxpy (`.oxp`)
+# Oxpy (`.py` Static Native Compiler)
 
-Oxpy is a Python-syntax, Rust-semantics compiled language.
+Oxpy is a two-stage compiler ecosystem that turns a statically checkable subset of `.py` files and multi-file Python projects into standalone native executables with zero runtime dependencies.
 
-Stage 1 compiles `.oxp` source files to Rust (edition 2024) via a zero-dependency
-compiler (`oxpyc`, pure Rust `std`), invokes `rustc --edition=2024 -O --error-format=json`,
-and remaps diagnostics back to `.oxp` lines and columns without leaking generated
-Rust file paths.
+- **Stage 1 (`oxpyc/`):** Compiles typed `.py` files and project directories to Rust (edition 2024) via a zero-dependency (`std`-only) compiler, verifies IR invariants (`VER001`-`VER006`), invokes `rustc`, and remaps diagnostics back to exact `.py` lines and columns without leaking generated paths.
+- **Runtime ABI (`oxpy-rt/`):** Minimal `std`-only C-ABI helpers (`oxpy_rt_floor_div_i64`, `oxpy_rt_mod_i64`) matching Python sign semantics across all quadrants.
+- **Stage 2 slice-0 (`oxpy-backend-cranelift/`):** Isolated Cranelift `0.139.1` JIT lowering backend consuming `oxpyc`'s crate-root contract.
 
-## Repository Layout
+## Layout
 
-- `oxpyc/` - Stage-1 compiler (`std`-only, zero external crates).
-- `stdlib-oxp/` - Standard library modules written in `.oxp`.
-- `examples/` - Runnable `.oxp` example programs (`hello.oxp`, `frame.oxp`, `traits.oxp`).
-- `benchmarks/` - Differential benchmark harness comparing CPython vs. compiled Oxpy binaries.
-- `tests/compiler_tests.rs` - End-to-end compiler, semantic rejection, formatter, and source-map tests.
-- `vendor/cpython/` - Upstream CPython source (pinned git submodule at commit `3d3fe01`) for reference and differential benchmarking.
+- `oxpyc/` - Zero-dependency Stage-1 compiler binary (`oxpy`) and shared contract library.
+- `oxpy-rt/` - Zero-dependency C-ABI runtime helpers for Stage-2 backends.
+- `oxpy-backend-cranelift/` - Minimal Cranelift JIT lowering slice for pure `i64` arithmetic and branching.
+- `docs/py-subset.md` - `.py` project compilation guide, support matrix, strict vs. `--compat` boundary, and known divergences.
+- `docs/stage2-backend-plan.md` - Shared Stage-2 contract surface.
+- `benchmarks/` - Differential benchmarks comparing CPython against native compiled executables.
+- `tests/compiler_tests.rs` - End-to-end compiler, project, cache, and diagnostic tests.
+- `examples/`, `stdlib-oxp/` - Internal legacy compatibility fixtures (non-user-facing; user CLI accepts `.py` files and project directories).
 
-## Language Highlights (Stage 1)
-
-- Significant indentation (`INDENT` / `DEDENT`, 4-space canonical style)
-- Immutable-by-default bindings with compile-time mutability inference for implicit assignments
-- Explicit `let` / `let mut` bindings for strict Rust-checked mutability
-- `struct`, `enum`, `trait`, `impl`, and exhaustive `match`
-- Sum error/option types: `T or E` (`Result<T, E>`), `T?` (`Option<T>`), and postfix `?` propagation
-- Honest semantics: `eval`, `exec`, `getattr`, `setattr`, `delattr`, `globals`, and `locals` are rejected at compile time in `resolver.rs`
-- No silent `.clone()` insertion on buffers to hide ownership or borrow errors
-
-## Quick Start
-
-Build the compiler:
+## Build and Test
 
 ```bash
-cd oxpyc && cargo build --release
-```
-
-Run tests:
-
-```bash
-cd oxpyc && cargo test
-```
-
-Format check:
-
-```bash
-./oxpyc/target/release/oxpy fmt --check examples stdlib-oxp
-```
-
-Compile and run examples:
-
-```bash
-./oxpyc/target/release/oxpy run examples/hello.oxp
-./oxpyc/target/release/oxpy run examples/frame.oxp
-./oxpyc/target/release/oxpy run examples/traits.oxp
-```
-
-Run differential benchmarks:
-
-```bash
-./benchmarks/run_benchmarks.sh
+RUSTFLAGS="-D warnings" cargo test --manifest-path oxpyc/Cargo.toml
+RUSTFLAGS="-D warnings" cargo build --manifest-path oxpyc/Cargo.toml --release
+RUSTFLAGS="-D warnings" cargo test --manifest-path oxpy-rt/Cargo.toml
+RUSTFLAGS="-D warnings" cargo test --manifest-path oxpy-backend-cranelift/Cargo.toml
 ```
 
 ## CLI Usage
 
-```text
-oxpy build <file.oxp> [-o <out>] [--emit-rs] [--keep-rs] [--debug]
-oxpy run <file.oxp> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [-- <args>...]
-oxpy check <file.oxp> [--emit-rs] [--keep-rs]
-oxpy fmt <file-or-dir>... [--check]
+```bash
+oxpy build <entry.py|project_dir> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [--cache] [--compat]
+oxpy run   <entry.py|project_dir> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [--cache] [--compat] [-- <args>...]
+oxpy check <entry.py|project_dir> [--emit-rs] [--keep-rs] [--compat]
+oxpy fmt   <file-or-dir>... [--check]
 ```
 
-## Third-Party License Attribution
-
-### CPython (`vendor/cpython/`)
-
-This repository includes upstream CPython as a pinned git submodule at
-`vendor/cpython/` (commit `3d3fe01`, from `https://github.com/python/cpython.git`)
-solely for language reference and differential benchmarking.
-
-CPython is licensed under the **Python Software Foundation License Version 2
-(PSF-2.0)** and the accompanying third-party licenses listed in
-[`vendor/cpython/LICENSE`](vendor/cpython/LICENSE). Copyright (c) Python Software
-Foundation. All rights reserved. Oxpy does not link against or redistribute
-CPython binaries in compiled `.oxp` executables.
-
-## Stage-2 (Cranelift / LLVM) Entry Criteria
-
-1. Full Stage-1 test suite passing cleanly with zero `todo!()` stubs in core compiler paths.
-2. Self-consistent source-map remapping for `E0308`, `E0382`, `E0384`, `E0499`, `E0502`, `E0004`, `E0596`, and `dead_code` with zero leaked temporary paths.
-3. Differential benchmark suite green across startup, RSS, throughput, and p99 latency.
-4. Stable typed HIR/MIR contract separating type checking and borrow checking from code generation.
-5. Complete `.oxp` module/package resolution and deterministic incremental build cache.
+Passing a project directory resolves `main.py`, `__main__.py`, `app.py`, or `src/main.py` automatically and defaults the output binary name to `./<dir_name>` when `-o` is omitted. On any error, partial output binaries are removed.

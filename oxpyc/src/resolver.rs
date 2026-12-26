@@ -34,6 +34,16 @@ pub fn resolve_program(
     source_map: &mut SourceMap,
     stdlib_dir: Option<&Path>,
 ) -> Result<IrProgram, Vec<Diagnostic>> {
+    resolve_project(entry_path, entry_src, None, source_map, stdlib_dir)
+}
+
+pub fn resolve_project(
+    entry_path: &Path,
+    entry_src: String,
+    project_root: Option<&Path>,
+    source_map: &mut SourceMap,
+    stdlib_dir: Option<&Path>,
+) -> Result<IrProgram, Vec<Diagnostic>> {
     let entry_id = source_map.add_file(entry_path.to_path_buf(), entry_src.clone());
     let mut diagnostics = Vec::new();
 
@@ -59,9 +69,11 @@ pub fn resolve_program(
     }
 
     let base_dir = entry_path.parent().unwrap_or_else(|| Path::new("."));
+    let root_dir = project_root.unwrap_or(base_dir);
     load_imports(
         &root_module.symbols.imports.clone(),
         base_dir,
+        root_dir,
         stdlib_dir,
         source_map,
         &mut imported_modules,
@@ -72,6 +84,9 @@ pub fn resolve_program(
 
     // Register imported module symbols so enum paths and mutating methods resolve cleanly.
     for imp in &root_module.symbols.imports.clone() {
+        if imp.relative_level > 0 && imp.module.is_empty() {
+            continue;
+        }
         if let Some(names) = &imp.names {
             let mod_name = imp.module.last().cloned().unwrap_or_default();
             for n in names {
@@ -99,9 +114,133 @@ pub fn resolve_program(
     })
 }
 
+fn relative_anchor(base_dir: &Path, relative_level: usize) -> PathBuf {
+    let mut cur = base_dir.to_path_buf();
+    for _ in 1..relative_level {
+        if let Some(parent) = cur.parent() {
+            cur = parent.to_path_buf();
+        }
+    }
+    cur
+}
+
+fn candidate_paths(
+    rel_base: &str,
+    imp_module: &[String],
+    search_dirs: &[&Path],
+    stdlib_dir: Option<&Path>,
+    allow_legacy_oxp: bool,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for dir in search_dirs {
+        candidates.push(dir.join(format!("{rel_base}.py")));
+        candidates.push(dir.join(rel_base).join("__init__.py"));
+    }
+    if allow_legacy_oxp {
+        for dir in search_dirs {
+            candidates.push(dir.join(format!("{rel_base}.oxp")));
+        }
+        if let Some(stdlib) = stdlib_dir {
+            candidates.push(stdlib.join(format!("{rel_base}.py")));
+            candidates.push(stdlib.join(rel_base).join("__init__.py"));
+            candidates.push(stdlib.join(format!("{rel_base}.oxp")));
+            if imp_module.first().map(|s| s.as_str()) == Some("stdlib") && imp_module.len() > 1 {
+                let stripped = imp_module[1..].join("/");
+                candidates.push(stdlib.join(format!("{stripped}.py")));
+                candidates.push(stdlib.join(format!("{stripped}.oxp")));
+            }
+        }
+        candidates.push(PathBuf::from("stdlib-oxp").join(format!("{rel_base}.oxp")));
+    }
+    candidates
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_single_module(
+    found: &Path,
+    mod_name: String,
+    span: Span,
+    base_dir: &Path,
+    project_root: &Path,
+    stdlib_dir: Option<&Path>,
+    source_map: &mut SourceMap,
+    loaded: &mut Vec<IrModule>,
+    loaded_paths: &mut HashSet<PathBuf>,
+    loading_paths: &mut HashSet<PathBuf>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let canon = fs::canonicalize(found).unwrap_or_else(|_| found.to_path_buf());
+    if loading_paths.contains(&canon) {
+        diagnostics.push(
+            Diagnostic::error(
+                "RES010",
+                format!("circular import detected while importing '{mod_name}'"),
+                span,
+            )
+            .with_help("break the import cycle by moving shared types or helpers into a third module"),
+        );
+        return;
+    }
+    if loaded_paths.contains(&canon) {
+        return;
+    }
+    loaded_paths.insert(canon.clone());
+    loading_paths.insert(canon.clone());
+
+    let src = match fs::read_to_string(found) {
+        Ok(s) => s,
+        Err(e) => {
+            loading_paths.remove(&canon);
+            diagnostics.push(Diagnostic::error(
+                "RES003",
+                format!("failed to read module '{}': {e}", found.display()),
+                span,
+            ));
+            return;
+        }
+    };
+
+    let file_id = source_map.add_file(found.to_path_buf(), src.clone());
+    let tokens = match tokenize(file_id, &src) {
+        Ok(t) => t,
+        Err(d) => {
+            loading_paths.remove(&canon);
+            diagnostics.push(d);
+            return;
+        }
+    };
+    let program = match parse(tokens) {
+        Ok(p) => p,
+        Err(d) => {
+            loading_paths.remove(&canon);
+            diagnostics.push(d);
+            return;
+        }
+    };
+
+    let mod_ir = IrModule::from_program(mod_name, found.to_path_buf(), file_id, program);
+    let nested_imports = mod_ir.symbols.imports.clone();
+    let nested_base = found.parent().unwrap_or(base_dir);
+    load_imports(
+        &nested_imports,
+        nested_base,
+        project_root,
+        stdlib_dir,
+        source_map,
+        loaded,
+        loaded_paths,
+        loading_paths,
+        diagnostics,
+    );
+    loading_paths.remove(&canon);
+    loaded.push(mod_ir);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_imports(
     imports: &[ImportItem],
     base_dir: &Path,
+    project_root: &Path,
     stdlib_dir: Option<&Path>,
     source_map: &mut SourceMap,
     loaded: &mut Vec<IrModule>,
@@ -110,99 +249,88 @@ fn load_imports(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for imp in imports {
+        // Handle `from . import mod_a, mod_b` (and `from .. import shared`).
+        if imp.relative_level > 0 && imp.module.is_empty() {
+            let anchor = relative_anchor(base_dir, imp.relative_level);
+            let search = [anchor.as_path()];
+            if let Some(names) = &imp.names {
+                for n in names {
+                    let candidates =
+                        candidate_paths(&n.name, std::slice::from_ref(&n.name), &search, stdlib_dir, false);
+                    let Some(found) = candidates.into_iter().find(|p| p.is_file()) else {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "RES002",
+                                format!("cannot find relative module '{}'", n.name),
+                                n.span,
+                            )
+                            .with_help("ensure the '.py' module or package '__init__.py' exists relative to the importing package"),
+                        );
+                        continue;
+                    };
+                    load_single_module(
+                        &found,
+                        module_name_from_path(&found),
+                        n.span,
+                        base_dir,
+                        project_root,
+                        stdlib_dir,
+                        source_map,
+                        loaded,
+                        loaded_paths,
+                        loading_paths,
+                        diagnostics,
+                    );
+                }
+            }
+            continue;
+        }
+
         if imp.module.is_empty() {
             continue;
         }
-        // Allow Rust std namespace imports directly without looking for an `.oxp` file.
+        // Allow Rust std namespace imports directly without looking for a `.py` file.
         if matches!(imp.module[0].as_str(), "std" | "core" | "alloc") {
             continue;
         }
 
         let rel_base = imp.module.join("/");
-        let mut candidates = Vec::new();
-        for ext in [".oxp", ".py"] {
-            let rel_path = format!("{rel_base}{ext}");
-            candidates.push(base_dir.join(&rel_path));
-            if let Some(stdlib) = stdlib_dir {
-                candidates.push(stdlib.join(&rel_path));
-                if imp.module[0] == "stdlib" && imp.module.len() > 1 {
-                    let stripped = format!("{}{ext}", imp.module[1..].join("/"));
-                    candidates.push(stdlib.join(stripped));
-                }
-            }
-            // Also probe default sibling `stdlib-oxp/` relative to working dir.
-            candidates.push(PathBuf::from("stdlib-oxp").join(&rel_path));
-        }
+        let anchor_buf;
+        let candidates = if imp.relative_level > 0 {
+            anchor_buf = relative_anchor(base_dir, imp.relative_level);
+            candidate_paths(&rel_base, &imp.module, &[anchor_buf.as_path()], stdlib_dir, false)
+        } else {
+            let search: Vec<&Path> = if base_dir == project_root {
+                vec![base_dir]
+            } else {
+                vec![base_dir, project_root]
+            };
+            candidate_paths(&rel_base, &imp.module, &search, stdlib_dir, true)
+        };
 
         let Some(found) = candidates.into_iter().find(|p| p.is_file()) else {
-            // If it isn't a local `.oxp`/`.py` module, emit a clear module-not-found error.
             diagnostics.push(
                 Diagnostic::error(
                     "RES002",
                     format!("cannot find module '{}'", imp.module.join(".")),
                     imp.span,
                 )
-                .with_help("ensure the `.oxp` or `.py` module exists relative to the entry file or in `stdlib-oxp/`"),
+                .with_help("ensure the '.py' module or package '__init__.py' exists relative to the project root"),
             );
             continue;
         };
 
-        let canon = fs::canonicalize(&found).unwrap_or_else(|_| found.clone());
-        if loading_paths.contains(&canon) {
-            diagnostics.push(
-                Diagnostic::error(
-                    "RES010",
-                    format!("circular import detected while importing '{}'", imp.module.join(".")),
-                    imp.span,
-                )
-                .with_help("break the import cycle by moving shared types or helpers into a third module"),
-            );
-            continue;
-        }
-        if loaded_paths.contains(&canon) {
-            continue;
-        }
-        loaded_paths.insert(canon.clone());
-        loading_paths.insert(canon.clone());
-
-        let src = match fs::read_to_string(&found) {
-            Ok(s) => s,
-            Err(e) => {
-                loading_paths.remove(&canon);
-                diagnostics.push(Diagnostic::error(
-                    "RES003",
-                    format!("failed to read module '{}': {e}", found.display()),
-                    imp.span,
-                ));
-                continue;
-            }
-        };
-
-        let file_id = source_map.add_file(found.clone(), src.clone());
-        let tokens = match tokenize(file_id, &src) {
-            Ok(t) => t,
-            Err(d) => {
-                loading_paths.remove(&canon);
-                diagnostics.push(d);
-                continue;
-            }
-        };
-        let program = match parse(tokens) {
-            Ok(p) => p,
-            Err(d) => {
-                loading_paths.remove(&canon);
-                diagnostics.push(d);
-                continue;
-            }
-        };
-
-        let mod_name = imp.module.last().cloned().unwrap_or_else(|| module_name_from_path(&found));
-        let mod_ir = IrModule::from_program(mod_name, found.clone(), file_id, program);
-        let nested_imports = mod_ir.symbols.imports.clone();
-        let nested_base = found.parent().unwrap_or(base_dir);
-        load_imports(
-            &nested_imports,
-            nested_base,
+        let mod_name = imp
+            .module
+            .last()
+            .cloned()
+            .unwrap_or_else(|| module_name_from_path(&found));
+        load_single_module(
+            &found,
+            mod_name,
+            imp.span,
+            base_dir,
+            project_root,
             stdlib_dir,
             source_map,
             loaded,
@@ -210,16 +338,20 @@ fn load_imports(
             loading_paths,
             diagnostics,
         );
-        loading_paths.remove(&canon);
-        loaded.push(mod_ir);
     }
 }
 
 fn module_name_from_path(path: &Path) -> String {
-    let raw = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("module");
+    let raw = if path.file_name().and_then(|s| s.to_str()) == Some("__init__.py") {
+        path.parent()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("module")
+    } else {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("module")
+    };
     let sanitized: String = raw
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })

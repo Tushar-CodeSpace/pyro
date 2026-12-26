@@ -16,7 +16,8 @@ const MAGIC: &[u8; 7] = b"OXPYBC\0";
 /// Public wire format version shared across Stage-1 and Stage-2 backends.
 pub const CACHE_FORMAT_VERSION: u32 = 2;
 
-/// Identifies input source syntax/mode so `.oxp` and `.py` cache entries never collide.
+/// Identifies input source syntax/mode so cache entries never collide across modes.
+/// `Oxp` is retained strictly as a non-user-facing legacy shim for existing internal fixtures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SourceKind {
@@ -27,10 +28,11 @@ pub enum SourceKind {
 impl SourceKind {
     pub fn from_path(path: &Path) -> Result<Self, String> {
         match path.extension().and_then(|e| e.to_str()) {
-            Some("oxp") => Ok(SourceKind::Oxp),
             Some("py") => Ok(SourceKind::Py),
+            // Legacy internal shim; user-facing CLI/docs accept `.py` files and directories only.
+            Some("oxp") => Ok(SourceKind::Oxp),
             other => Err(format!(
-                "unsupported input extension '{}'; expected '.oxp' or '.py'",
+                "unsupported input extension '{}'; expected '.py' file or project directory",
                 other.unwrap_or("<none>")
             )),
         }
