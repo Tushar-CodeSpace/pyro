@@ -268,3 +268,179 @@ fn emit_rs_and_keep_rs_flags_work() {
     assert!(file.with_extension("oxp.rs").is_file());
     let _ = fs::remove_dir_all(file.parent().unwrap());
 }
+
+#[test]
+fn rejects_circular_oxp_imports() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("oxpy_circ_{}_{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("mod_a.oxp");
+    let b = dir.join("mod_b.oxp");
+    fs::write(&a, "import mod_b\n\ndef main():\n    print(\"a\")\n").unwrap();
+    fs::write(&b, "import mod_a\n\npub def helper() -> int:\n    return 1\n").unwrap();
+
+    let out = run_oxpy(&["check", a.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "expected circular import failure");
+    assert!(
+        stderr.contains("RES010"),
+        "expected RES010 circular import diagnostic, got:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn oxpy_cache_invalidates_on_transitive_dep_and_corruption() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("oxpy_cache_{}_{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let dep_b = dir.join("dep_b.oxp");
+    let dep_a = dir.join("dep_a.oxp");
+    let main_oxp = dir.join("main.oxp");
+    let cache_dir = dir.join(".oxpy-cache");
+
+    fs::write(&dep_b, "pub def value() -> int:\n    return 10\n").unwrap();
+    fs::write(
+        &dep_a,
+        "import dep_b\n\npub def get() -> int:\n    return dep_b.value() + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        &main_oxp,
+        "import dep_a\n\ndef main():\n    print(dep_a.get())\n",
+    )
+    .unwrap();
+
+    // First run populates .oxpy-cache/
+    let o1 = run_oxpy(&["run", main_oxp.to_str().unwrap(), "--cache"]);
+    assert!(o1.status.success(), "{}", String::from_utf8_lossy(&o1.stderr));
+    assert_eq!(String::from_utf8_lossy(&o1.stdout).trim(), "11");
+    assert!(cache_dir.is_dir(), "expected .oxpy-cache dir to be created");
+
+    // Second run uses cached binary
+    let o2 = run_oxpy(&["run", main_oxp.to_str().unwrap(), "--cache"]);
+    assert!(o2.status.success(), "{}", String::from_utf8_lossy(&o2.stderr));
+    assert_eq!(String::from_utf8_lossy(&o2.stdout).trim(), "11");
+
+    // Corrupt metadata file -> graceful rebuild
+    for entry in fs::read_dir(&cache_dir).unwrap().flatten() {
+        if entry.path().extension().and_then(|s| s.to_str()) == Some("meta") {
+            fs::write(entry.path(), b"corrupt_meta").unwrap();
+        }
+    }
+    let o3 = run_oxpy(&["run", main_oxp.to_str().unwrap(), "--cache"]);
+    assert!(o3.status.success(), "{}", String::from_utf8_lossy(&o3.stderr));
+    assert_eq!(String::from_utf8_lossy(&o3.stdout).trim(), "11");
+
+    // Modify transitive dependency -> cache must invalidate and rebuild
+    fs::write(&dep_b, "pub def value() -> int:\n    return 41\n").unwrap();
+    let o4 = run_oxpy(&["run", main_oxp.to_str().unwrap(), "--cache"]);
+    assert!(o4.status.success(), "{}", String::from_utf8_lossy(&o4.stderr));
+    assert_eq!(String::from_utf8_lossy(&o4.stdout).trim(), "42");
+
+    // Flip toolchain fingerprint byte inside .meta -> cache must invalidate and rebuild
+    let mut meta_file = None;
+    for entry in fs::read_dir(&cache_dir).unwrap().flatten() {
+        if entry.path().extension().and_then(|s| s.to_str()) == Some("meta") {
+            let mut bytes = fs::read(entry.path()).unwrap();
+            // Layout: 7B magic + 4B version + 8B entry_hash + 8B toolchain_hash
+            bytes[19] ^= 0xff;
+            fs::write(entry.path(), &bytes).unwrap();
+            meta_file = Some(entry.path());
+        }
+    }
+    let o5 = run_oxpy(&["run", main_oxp.to_str().unwrap(), "--cache"]);
+    assert!(o5.status.success(), "{}", String::from_utf8_lossy(&o5.stderr));
+    assert_eq!(String::from_utf8_lossy(&o5.stdout).trim(), "42");
+    let rewritten = fs::read(meta_file.unwrap()).unwrap();
+    // Rewritten cache must carry the active toolchain hash, not the flipped byte.
+    assert_eq!(u32::from_le_bytes(rewritten[7..11].try_into().unwrap()), 2);
+
+    // Debug flag produces its own isolated cache entry.
+    let o6 = run_oxpy(&["run", main_oxp.to_str().unwrap(), "--debug", "--cache"]);
+    assert!(o6.status.success(), "{}", String::from_utf8_lossy(&o6.stderr));
+    assert_eq!(String::from_utf8_lossy(&o6.stdout).trim(), "42");
+    let meta_count = fs::read_dir(&cache_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("meta"))
+        .count();
+    assert_eq!(meta_count, 2, "expected separate release and debug cache entries");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_forbidden_builtins_in_const_and_fstring() {
+    let f1 = temp_oxp_file(
+        "forbid_const.oxp",
+        "const X: int = 1 + eval(\"2\")\n\ndef main():\n    print(X)\n",
+    );
+    let o1 = run_oxpy(&["check", f1.to_str().unwrap()]);
+    let s1 = String::from_utf8_lossy(&o1.stderr);
+    assert!(!o1.status.success() && s1.contains("RES001"), "got:\n{s1}");
+    let _ = fs::remove_dir_all(f1.parent().unwrap());
+
+    let f2 = temp_oxp_file(
+        "forbid_fstr.oxp",
+        "def main():\n    print(f\"val={1 + eval('2')}\")\n",
+    );
+    let o2 = run_oxpy(&["check", f2.to_str().unwrap()]);
+    let s2 = String::from_utf8_lossy(&o2.stderr);
+    assert!(!o2.status.success() && s2.contains("RES001"), "got:\n{s2}");
+    let _ = fs::remove_dir_all(f2.parent().unwrap());
+}
+
+#[test]
+fn oxpy_cache_invalidates_on_rustflags_change() {
+    let src = "def main():\n    print(7 * 6)\n";
+    let file = temp_oxp_file("rf_cache.oxp", src);
+    let cache_dir = file.parent().unwrap().join(".oxpy-cache");
+
+    let run_with_flags = |rf: Option<&str>| -> Output {
+        let mut cmd = Command::new(oxpy_bin());
+        cmd.current_dir(repo_root())
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("TARGET");
+        if let Some(val) = rf {
+            cmd.env("RUSTFLAGS", val);
+        }
+        cmd.args(["run", file.to_str().unwrap(), "--cache"])
+            .output()
+            .expect("execute oxpy with RUSTFLAGS")
+    };
+
+    let read_tc_hash = || -> u64 {
+        for entry in fs::read_dir(&cache_dir).unwrap().flatten() {
+            if entry.path().extension().and_then(|s| s.to_str()) == Some("meta") {
+                let bytes = fs::read(entry.path()).unwrap();
+                return u64::from_le_bytes(bytes[19..27].try_into().unwrap());
+            }
+        }
+        panic!("expected .meta file in .oxpy-cache");
+    };
+
+    let o1 = run_with_flags(None);
+    assert!(o1.status.success(), "{}", String::from_utf8_lossy(&o1.stderr));
+    assert_eq!(String::from_utf8_lossy(&o1.stdout).trim(), "42");
+    let h1 = read_tc_hash();
+
+    let o2 = run_with_flags(Some("-C opt-level=2"));
+    assert!(o2.status.success(), "{}", String::from_utf8_lossy(&o2.stderr));
+    assert_eq!(String::from_utf8_lossy(&o2.stdout).trim(), "42");
+    let h2 = read_tc_hash();
+
+    assert_ne!(
+        h1, h2,
+        "expected RUSTFLAGS change to produce a new toolchain fingerprint in .meta"
+    );
+
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}

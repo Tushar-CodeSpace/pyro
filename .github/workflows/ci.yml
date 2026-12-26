@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*", "oxpyc-v*", "rpy-v*"]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: ASCII and zero-emoji lint
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          root = pathlib.Path(".")
+          skip_dirs = {".git", "target", "vendor", "__pycache__", "results"}
+          skip_suffix = {".pyc", ".rpybc", ".bin", ".rmeta"}
+          bad = []
+          for p in sorted(root.rglob("*")):
+              if not p.is_file():
+                  continue
+              if any(part in skip_dirs for part in p.parts):
+                  continue
+              if p.suffix in skip_suffix:
+                  continue
+              try:
+                  text = p.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              for i, ch in enumerate(text):
+                  if ord(ch) > 127:
+                      bad.append((str(p), i, repr(ch)))
+                      break
+          if bad:
+              print("Non-ASCII characters found:", bad)
+              sys.exit(1)
+          print("ASCII lint passed.")
+          PY
+
+      - name: Test and build oxpyc
+        working-directory: oxpyc
+        run: |
+          cargo test
+          cargo build --release
+
+      - name: Test and build rpy (if present)
+        run: |
+          if [ -f rpy/Cargo.toml ]; then
+            cd rpy
+            cargo test
+            cargo build --release
+          else
+            echo "rpy/ not present in this checkout; skipping."
+          fi
+
+      - name: Differential benchmark smoke check
+        env:
+          OXPY_BENCH_WARMUP: "1"
+          OXPY_BENCH_RUNS: "3"
+        run: python3 benchmarks/run_benchmarks.py

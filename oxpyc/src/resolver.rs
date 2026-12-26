@@ -43,8 +43,10 @@ pub fn resolve_program(
 
     let mut imported_modules = Vec::new();
     let mut loaded_paths = HashSet::new();
+    let mut loading_paths = HashSet::new();
     if let Ok(canon) = fs::canonicalize(entry_path) {
-        loaded_paths.insert(canon);
+        loaded_paths.insert(canon.clone());
+        loading_paths.insert(canon);
     }
 
     let base_dir = entry_path.parent().unwrap_or_else(|| Path::new("."));
@@ -55,6 +57,7 @@ pub fn resolve_program(
         source_map,
         &mut imported_modules,
         &mut loaded_paths,
+        &mut loading_paths,
         &mut diagnostics,
     );
 
@@ -94,6 +97,7 @@ fn load_imports(
     source_map: &mut SourceMap,
     loaded: &mut Vec<IrModule>,
     loaded_paths: &mut HashSet<PathBuf>,
+    loading_paths: &mut HashSet<PathBuf>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for imp in imports {
@@ -131,14 +135,27 @@ fn load_imports(
         };
 
         let canon = fs::canonicalize(&found).unwrap_or_else(|_| found.clone());
+        if loading_paths.contains(&canon) {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RES010",
+                    format!("circular import detected while importing '{}'", imp.module.join(".")),
+                    imp.span,
+                )
+                .with_help("break the import cycle by moving shared types or helpers into a third module"),
+            );
+            continue;
+        }
         if loaded_paths.contains(&canon) {
             continue;
         }
-        loaded_paths.insert(canon);
+        loaded_paths.insert(canon.clone());
+        loading_paths.insert(canon.clone());
 
         let src = match fs::read_to_string(&found) {
             Ok(s) => s,
             Err(e) => {
+                loading_paths.remove(&canon);
                 diagnostics.push(Diagnostic::error(
                     "RES003",
                     format!("failed to read module '{}': {e}", found.display()),
@@ -152,6 +169,7 @@ fn load_imports(
         let tokens = match tokenize(file_id, &src) {
             Ok(t) => t,
             Err(d) => {
+                loading_paths.remove(&canon);
                 diagnostics.push(d);
                 continue;
             }
@@ -159,6 +177,7 @@ fn load_imports(
         let program = match parse(tokens) {
             Ok(p) => p,
             Err(d) => {
+                loading_paths.remove(&canon);
                 diagnostics.push(d);
                 continue;
             }
@@ -175,8 +194,10 @@ fn load_imports(
             source_map,
             loaded,
             loaded_paths,
+            loading_paths,
             diagnostics,
         );
+        loading_paths.remove(&canon);
         loaded.push(mod_ir);
     }
 }
@@ -263,7 +284,7 @@ pub fn resolve_module(module: &mut IrModule, diagnostics: &mut Vec<Diagnostic>) 
                 }
             }
             Item::Const(c) => {
-                check_forbidden_expr(&c.value, diagnostics);
+                check_forbidden_expr_recursive(&c.value, diagnostics);
             }
             Item::Impl(_) | Item::Import(_) | Item::TypeAlias(_) => {}
         }
@@ -707,14 +728,133 @@ fn check_forbidden_expr(expr: &Expr, diagnostics: &mut Vec<Diagnostic>) {
     }
 }
 
-fn reject_forbidden_in_raw_expr(raw: &str, span: Span, diagnostics: &mut Vec<Diagnostic>) {
-    let trimmed = raw.trim();
-    for name in FORBIDDEN_BUILTINS {
-        let prefix = format!("{name}(");
-        if trimmed == *name || trimmed.starts_with(&prefix) {
-            emit_forbidden_diag(name, span, diagnostics);
-            return;
+fn check_forbidden_expr_recursive(expr: &Expr, diagnostics: &mut Vec<Diagnostic>) {
+    check_forbidden_expr(expr, diagnostics);
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            check_forbidden_expr_recursive(callee, diagnostics);
+            for arg in args {
+                check_forbidden_expr_recursive(&arg.value, diagnostics);
+            }
         }
+        Expr::MethodCall { receiver, args, .. } => {
+            check_forbidden_expr_recursive(receiver, diagnostics);
+            for arg in args {
+                check_forbidden_expr_recursive(&arg.value, diagnostics);
+            }
+        }
+        Expr::Ref { expr: inner, .. }
+        | Expr::Unary { expr: inner, .. }
+        | Expr::Try { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Field { object: inner, .. } => {
+            check_forbidden_expr_recursive(inner, diagnostics);
+        }
+        Expr::Binary { left, right, .. }
+        | Expr::Index {
+            object: left,
+            index: right,
+            ..
+        } => {
+            check_forbidden_expr_recursive(left, diagnostics);
+            check_forbidden_expr_recursive(right, diagnostics);
+        }
+        Expr::List { elems, .. } | Expr::Tuple { elems, .. } => {
+            for e in elems {
+                check_forbidden_expr_recursive(e, diagnostics);
+            }
+        }
+        Expr::Dict { entries, .. } => {
+            for (k, v) in entries {
+                check_forbidden_expr_recursive(k, diagnostics);
+                check_forbidden_expr_recursive(v, diagnostics);
+            }
+        }
+        Expr::Range { start, end, .. } => {
+            if let Some(s) = start {
+                check_forbidden_expr_recursive(s, diagnostics);
+            }
+            if let Some(e) = end {
+                check_forbidden_expr_recursive(e, diagnostics);
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                check_forbidden_expr_recursive(v, diagnostics);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            check_forbidden_expr_recursive(cond, diagnostics);
+            check_forbidden_expr_recursive(then_expr, diagnostics);
+            check_forbidden_expr_recursive(else_expr, diagnostics);
+        }
+        Expr::Closure { body, .. } => check_forbidden_expr_recursive(body, diagnostics),
+        Expr::FStr(parts, span) => {
+            for part in parts {
+                if let FStrPart::Expr { expr: raw_expr, .. } = part {
+                    reject_forbidden_in_raw_expr(raw_expr, *span, diagnostics);
+                }
+            }
+        }
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Str(_, _)
+        | Expr::Bool(_, _)
+        | Expr::None(_)
+        | Expr::Ident(_, _)
+        | Expr::Path(_, _) => {}
+    }
+}
+
+/// Scans identifier tokens inside a raw f-string expression (skipping quoted literals)
+/// and returns the first forbidden dynamic builtin name found, if any.
+pub fn find_forbidden_in_raw_expr(raw: &str) -> Option<&'static str> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    let mut in_quote: Option<char> = None;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = in_quote {
+            if ch == '\\' {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            in_quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            if let Some(&name) = FORBIDDEN_BUILTINS.iter().find(|&&b| b == ident) {
+                return Some(name);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn reject_forbidden_in_raw_expr(raw: &str, span: Span, diagnostics: &mut Vec<Diagnostic>) {
+    if let Some(name) = find_forbidden_in_raw_expr(raw) {
+        emit_forbidden_diag(name, span, diagnostics);
     }
 }
 

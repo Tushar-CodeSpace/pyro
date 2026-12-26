@@ -5,6 +5,8 @@
 *.rs.gen
 *.oxp.rs
 *.oxp.bin
+*.rpybc
+.oxpy-cache/
 
 # Benchmark outputs
 /benchmarks/results/

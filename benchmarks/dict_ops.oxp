@@ -1,0 +1,12 @@
+def main():
+    let mut d: Dict[int, int] = {}
+    for i in range(0, 50000):
+        d.insert(i, i * 2)
+    total = 0
+    for i in range(0, 50000):
+        match d.get(&i):
+            case Some(v):
+                total += v
+            case None:
+                pass
+    print(total)

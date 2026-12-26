@@ -1,8 +1,10 @@
 mod ast;
+mod cache;
 mod codegen_rust;
 mod driver;
 mod fmt;
 mod ir;
+mod ir_verify;
 mod json;
 mod lexer;
 mod parser;
@@ -70,6 +72,7 @@ fn run_compile(mode: CommandMode, args: &[String]) -> ExitCode {
     let mut emit_rs = false;
     let mut keep_rs = false;
     let mut debug = false;
+    let mut use_cache = false;
     let mut run_args = Vec::new();
 
     let mut i = 0;
@@ -84,6 +87,8 @@ fn run_compile(mode: CommandMode, args: &[String]) -> ExitCode {
             keep_rs = true;
         } else if arg == "--debug" {
             debug = true;
+        } else if arg == "--cache" {
+            use_cache = true;
         } else if arg == "-o" || arg == "--output" {
             i += 1;
             if let Some(val) = args.get(i) {
@@ -118,6 +123,7 @@ fn run_compile(mode: CommandMode, args: &[String]) -> ExitCode {
         emit_rs,
         keep_rs,
         debug,
+        use_cache,
         run_args,
     };
 
@@ -149,8 +155,8 @@ fn print_usage() {
     println!("oxpy 0.1.0 - Oxpy (.oxp) Stage-1 Compiler");
     println!();
     println!("USAGE:");
-    println!("  oxpy build <file.oxp> [-o <out>] [--emit-rs] [--keep-rs] [--debug]");
-    println!("  oxpy run   <file.oxp> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [-- <args>...]");
+    println!("  oxpy build <file.oxp> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [--cache]");
+    println!("  oxpy run   <file.oxp> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [--cache] [-- <args>...]");
     println!("  oxpy check <file.oxp> [--emit-rs] [--keep-rs]");
     println!("  oxpy fmt   <file-or-dir>... [--check]");
 }

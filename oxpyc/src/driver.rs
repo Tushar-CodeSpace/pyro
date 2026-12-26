@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::cache;
 use crate::codegen_rust::{GeneratedRust, generate_rust};
+use crate::ir_verify::verify_program;
 use crate::json::parse_json;
 use crate::resolver::resolve_program;
 use crate::span::{CodegenLineMap, Diagnostic, Severity, SourceMap};
@@ -23,6 +25,7 @@ pub struct CompileOptions {
     pub emit_rs: bool,
     pub keep_rs: bool,
     pub debug: bool,
+    pub use_cache: bool,
     pub run_args: Vec<String>,
 }
 
@@ -41,15 +44,78 @@ pub fn execute(opts: &CompileOptions) -> Result<CompileResult, String> {
     let src = fs::read_to_string(&opts.input)
         .map_err(|e| format!("failed to read '{}': {e}", opts.input.display()))?;
 
+    let cache_dir = opts
+        .input
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".oxpy-cache");
+    let tc_hash = if opts.use_cache {
+        cache::toolchain_fingerprint()
+    } else {
+        0
+    };
+
+    // Fast path for cached build/run when `--cache` is enabled and no emitted Rust is requested.
+    if opts.use_cache && !opts.emit_rs && !opts.keep_rs && opts.mode != CommandMode::Check {
+        if let Some(cached_bin) =
+            cache::load_cached_bin(&cache_dir, &opts.input, &src, tc_hash, opts.debug)
+        {
+            if opts.mode == CommandMode::Build {
+                let target = opts
+                    .output
+                    .clone()
+                    .unwrap_or_else(|| opts.input.with_extension(""));
+                fs::copy(&cached_bin, &target)
+                    .map_err(|e| format!("failed to restore cached binary: {e}"))?;
+                return Ok(CompileResult {
+                    diagnostics: String::new(),
+                    output_bin: Some(target),
+                    emitted_rs_path: None,
+                });
+            }
+            if opts.mode == CommandMode::Run {
+                let status = Command::new(&cached_bin)
+                    .args(&opts.run_args)
+                    .status()
+                    .map_err(|e| format!("failed to run cached binary: {e}"))?;
+                if !status.success() {
+                    let code = status.code().unwrap_or(1);
+                    return Err(format!("program exited with status {code}"));
+                }
+                return Ok(CompileResult {
+                    diagnostics: String::new(),
+                    output_bin: opts.output.clone(),
+                    emitted_rs_path: None,
+                });
+            }
+        }
+    }
+
     let mut source_map = SourceMap::new();
     let stdlib_dir = locate_stdlib(&opts.input);
-    let ir = match resolve_program(&opts.input, src, &mut source_map, stdlib_dir.as_deref()) {
+    let ir = match resolve_program(&opts.input, src.clone(), &mut source_map, stdlib_dir.as_deref()) {
         Ok(program) => program,
         Err(diags) => {
             let rendered: Vec<String> = diags.iter().map(|d| d.render(&source_map)).collect();
             return Err(rendered.join("\n"));
         }
     };
+
+    if let Err(diags) = verify_program(&ir) {
+        let rendered: Vec<String> = diags.iter().map(|d| d.render(&source_map)).collect();
+        return Err(rendered.join("\n"));
+    }
+
+    let mut deps: Vec<(PathBuf, u64)> = Vec::with_capacity(ir.imported_modules.len());
+    for m in &ir.imported_modules {
+        let canon = fs::canonicalize(&m.path).unwrap_or_else(|_| m.path.clone());
+        if let Ok(mod_src) = fs::read_to_string(&canon) {
+            let h = cache::source_hash(&mod_src);
+            if !deps.iter().any(|(p, _)| p == &canon) {
+                deps.push((canon, h));
+            }
+        }
+    }
 
     let GeneratedRust {
         source: rust_code,
@@ -89,6 +155,11 @@ pub fn execute(opts: &CompileOptions) -> Result<CompileResult, String> {
     };
 
     let crate_name = sanitize_crate_name(stem);
+    // Ambient RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS are intentionally NOT forwarded
+    // to `rustc` here so callers cannot accidentally override `--edition=2024`,
+    // `--error-format=json`, `--crate-type=bin`, or `--debug`/`-O` contracts.
+    // They remain folded into `cache::toolchain_fingerprint()` so `.oxpy-cache/`
+    // still invalidates whenever the surrounding toolchain environment drifts.
     let mut cmd = Command::new("rustc");
     cmd.arg("--edition=2024")
         .arg("--error-format=json")
@@ -148,6 +219,18 @@ pub fn execute(opts: &CompileOptions) -> Result<CompileResult, String> {
             output_bin: None,
             emitted_rs_path: opts.keep_rs.then_some(rs_path),
         });
+    }
+
+    if opts.use_cache && opts.mode != CommandMode::Check {
+        let _ = cache::store_cached_bin(
+            &cache_dir,
+            &opts.input,
+            &src,
+            tc_hash,
+            opts.debug,
+            &deps,
+            &bin_path,
+        );
     }
 
     if opts.mode == CommandMode::Run {

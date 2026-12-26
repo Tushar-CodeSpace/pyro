@@ -112,6 +112,7 @@ def main() -> int:
     workloads = [
         ("startup", BENCH_DIR / "startup.oxp", BENCH_DIR / "startup.py"),
         ("fib_200k", BENCH_DIR / "fib.oxp", BENCH_DIR / "fib.py"),
+        ("dict_ops", BENCH_DIR / "dict_ops.oxp", BENCH_DIR / "dict_ops.py"),
     ]
 
     report: dict[str, object] = {
@@ -159,6 +160,8 @@ def main() -> int:
             f"{name:<12} {'cpython':<10} {py_stats['mean_ms']:>10.3f} {py_stats['p99_ms']:>10.3f} "
             f"{py_stats['throughput_ops_s']:>10.2f} {py_stats['peak_rss_kb']:>10d}"
         )
+        # Note: p99 uses ceiling rank across `runs` samples; allocator-heavy workloads
+        # such as `dict_ops` show occasional single-sample tail variance from OS scheduling.
         print(
             f"{name:<12} {'oxpy':<10} {oxp_stats['mean_ms']:>10.3f} {oxp_stats['p99_ms']:>10.3f} "
             f"{oxp_stats['throughput_ops_s']:>10.2f} {oxp_stats['peak_rss_kb']:>10d}"
