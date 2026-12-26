@@ -280,6 +280,10 @@ fn declare_fn(
 /// - Local opaque `list[int]`, `dict[int, int]`, and `dict[str, int]` (string literal keys),
 ///   with ownership transfer on returned `list[int]`, free-before-overwrite on reassignment,
 ///   and explicit rejection of container aliasing.
+///
+/// Slice-6 math shim audit: `float`/`f64`, `import math`, `math.{floor,ceil,trunc,sqrt,fabs}`,
+/// and `min`/`max` are not lowered yet and are rejected loudly before codegen rather than
+/// falling back to unguarded casts.
 pub fn compile_i64_slice(path: &Path, source: &str) -> Result<CompiledJitModule, String> {
     let _source_kind = SourceKind::from_path(path)?;
     let mut source_map = SourceMap::new();
