@@ -19,7 +19,7 @@ Oxpy reports errors with exact `file:line:col` spans before invoking `rustc` whe
 
 ### `RES002` - Module Not Found
 
-- **Cause:** An imported module or relative target does not resolve to a `.py` file or package `__init__.py`. For common CPython stdlib modules (`os`, `sys`, `json`, `re`, `math`, `pathlib`), Oxpy emits targeted guidance explaining that the module is not yet mapped (with no silent CPython fallback).
+- **Cause:** An imported module or relative target does not resolve to a `.py` file or package `__init__.py`. For common CPython stdlib modules (`os`, `sys`, `json`, `re`, `pathlib`), Oxpy emits targeted guidance explaining that the module is not yet mapped (with no silent CPython fallback). For `math` in `.py` mode, `{floor, ceil, trunc, sqrt, fabs}` are supported natively; any other symbol fails with `RES002`.
 - **Fix:** Confirm the file path relative to the importing package or project root, ensure `__init__.py` exists for package imports, or run stdlib-dependent utilities with `python3`.
 
 ### `RES003` - Failed to Read Module

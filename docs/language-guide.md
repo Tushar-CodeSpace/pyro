@@ -44,6 +44,12 @@ Supported import forms:
 
 Circular imports across modules or packages fail with `RES010`.
 
+## Built-In Static Shims (`.py` Mode)
+
+- **`math` subset:** `import math` (or `import math as m`) and `from math import floor, ceil, trunc, sqrt, fabs` (including aliases) lower directly to Rust float/int intrinsics with zero CPython fallback. Unsupported `math` symbols fail with `RES002`.
+- **Two-argument `min(a, b)` / `max(a, b)`:** Lower directly to `std::cmp::min` / `std::cmp::max`.
+- Other CPython stdlib modules (`os`, `sys`, `json`, `re`, `pathlib`) remain rejected with targeted `RES002` guidance.
+
 ## Forbidden Dynamic Features
 
 Oxpy guarantees static typing and zero runtime `eval`/reflection. The following are hard errors before codegen:

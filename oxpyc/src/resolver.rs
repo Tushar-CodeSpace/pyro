@@ -8,6 +8,9 @@ use crate::lexer::tokenize;
 use crate::parser::parse;
 use crate::span::{Diagnostic, SourceMap, Span};
 
+/// Pure `math` module functions lowered directly in `.py` mode without CPython fallback.
+pub const BUILTIN_PY_MATH: &[&str] = &["floor", "ceil", "trunc", "sqrt", "fabs"];
+
 /// Built-in dynamic runtime features intentionally rejected by Oxpy.
 pub const FORBIDDEN_BUILTINS: &[&str] = &[
     "eval",
@@ -75,6 +78,7 @@ pub fn resolve_project(
         base_dir,
         root_dir,
         stdlib_dir,
+        root_module.source_kind == crate::cache::SourceKind::Py,
         source_map,
         &mut imported_modules,
         &mut loaded_paths,
@@ -146,7 +150,7 @@ pub fn stdlib_import_hint(module_root: &str) -> Option<&'static str> {
             "CPython module 're' is not yet mapped in Oxpy; use plain string checks or run with `python3`",
         ),
         "math" => Some(
-            "CPython module 'math' is not yet mapped in Oxpy; use built-in arithmetic or explicit helper functions",
+            "CPython 'math' supports static subset {floor, ceil, trunc, sqrt, fabs} in '.py' mode; use one of those or run with `python3`",
         ),
         "pathlib" => Some(
             "CPython module 'pathlib' is not yet mapped in Oxpy; pass explicit file path strings or run with `python3`",
@@ -261,12 +265,14 @@ fn load_single_module(
 
     let mod_ir = IrModule::from_program(mod_name, found.to_path_buf(), file_id, program);
     let nested_imports = mod_ir.symbols.imports.clone();
+    let nested_is_py = mod_ir.source_kind == crate::cache::SourceKind::Py;
     let nested_base = found.parent().unwrap_or(base_dir);
     load_imports(
         &nested_imports,
         nested_base,
         project_root,
         stdlib_dir,
+        nested_is_py,
         source_map,
         loaded,
         loaded_paths,
@@ -283,6 +289,7 @@ fn load_imports(
     base_dir: &Path,
     project_root: &Path,
     stdlib_dir: Option<&Path>,
+    is_py_module: bool,
     source_map: &mut SourceMap,
     loaded: &mut Vec<IrModule>,
     loaded_paths: &mut HashSet<PathBuf>,
@@ -333,6 +340,32 @@ fn load_imports(
         // Allow Rust std namespace imports directly without looking for a `.py` file.
         if matches!(imp.module[0].as_str(), "std" | "core" | "alloc") {
             continue;
+        }
+
+        // In `.py` mode, map `import math` / `from math import ...` to the built-in static shim
+        // when no local `math.py` file shadows it.
+        if is_py_module && imp.relative_level == 0 && imp.module == ["math"] {
+            let local_math = base_dir.join("math.py").is_file()
+                || project_root.join("math.py").is_file();
+            if !local_math {
+                if let Some(names) = &imp.names {
+                    for n in names {
+                        if !BUILTIN_PY_MATH.contains(&n.name.as_str()) {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    "RES002",
+                                    format!("unsupported symbol '{}' in static 'math' shim", n.name),
+                                    n.span,
+                                )
+                                .with_help(
+                                    "supported static 'math' functions are: floor, ceil, trunc, sqrt, fabs; run with `python3` for others",
+                                ),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
         }
 
         let rel_base = imp.module.join("/");
