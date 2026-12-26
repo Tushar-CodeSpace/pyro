@@ -5,6 +5,7 @@ use crate::ast::{
     ConstDef, EnumDef, FnDef, ImplDef, ImportItem, Item, Program, StructDef, TraitDef,
     TypeAliasDef,
 };
+use crate::cache::SourceKind;
 use crate::span::Span;
 
 /// Resolved Stage-1 Intermediate Representation ready for Rust codegen.
@@ -20,6 +21,7 @@ pub struct IrModule {
     pub name: String,
     pub path: PathBuf,
     pub file_id: usize,
+    pub source_kind: SourceKind,
     pub items: Vec<Item>,
     pub symbols: SymbolTable,
     pub inferred_mut_bindings: HashSet<BindingKey>,
@@ -151,6 +153,7 @@ impl IrModule {
         file_id: usize,
         program: Program,
     ) -> Self {
+        let source_kind = SourceKind::from_path(&path).unwrap_or(SourceKind::Oxp);
         let mut symbols = SymbolTable::default();
         for item in &program.items {
             symbols.register_item(item);
@@ -159,6 +162,7 @@ impl IrModule {
             name,
             path,
             file_id,
+            source_kind,
             items: program.items,
             symbols,
             inferred_mut_bindings: HashSet::new(),

@@ -41,6 +41,7 @@ pub fn execute(opts: &CompileOptions) -> Result<CompileResult, String> {
     if !opts.input.is_file() {
         return Err(format!("input file not found: '{}'", opts.input.display()));
     }
+    let source_kind = cache::SourceKind::from_path(&opts.input)?;
     let src = fs::read_to_string(&opts.input)
         .map_err(|e| format!("failed to read '{}': {e}", opts.input.display()))?;
 
@@ -50,7 +51,7 @@ pub fn execute(opts: &CompileOptions) -> Result<CompileResult, String> {
         .unwrap_or_else(|| Path::new("."))
         .join(".oxpy-cache");
     let tc_hash = if opts.use_cache {
-        cache::toolchain_fingerprint()
+        cache::toolchain_fingerprint_for_source(source_kind)
     } else {
         0
     };
@@ -61,10 +62,12 @@ pub fn execute(opts: &CompileOptions) -> Result<CompileResult, String> {
             cache::load_cached_bin(&cache_dir, &opts.input, &src, tc_hash, opts.debug)
         {
             if opts.mode == CommandMode::Build {
-                let target = opts
-                    .output
-                    .clone()
-                    .unwrap_or_else(|| opts.input.with_extension(""));
+                let stem = opts
+                    .input
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("oxpy_out");
+                let target = opts.output.clone().unwrap_or_else(|| PathBuf::from(stem));
                 fs::copy(&cached_bin, &target)
                     .map_err(|e| format!("failed to restore cached binary: {e}"))?;
                 return Ok(CompileResult {
@@ -149,7 +152,7 @@ pub fn execute(opts: &CompileOptions) -> Result<CompileResult, String> {
 
     let bin_path = match (&opts.output, opts.mode) {
         (Some(p), _) => p.clone(),
-        (None, CommandMode::Build) => opts.input.with_extension(""),
+        (None, CommandMode::Build) => PathBuf::from(stem),
         (None, CommandMode::Run) => temp_dir.join(format!("oxpy_bin_{stem}_{pid}_{stamp}")),
         (None, CommandMode::Check) => temp_dir.join(format!("oxpy_chk_{stem}_{pid}_{stamp}.rmeta")),
     };

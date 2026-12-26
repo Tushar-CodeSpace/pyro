@@ -19,6 +19,15 @@ pub const FORBIDDEN_BUILTINS: &[&str] = &[
     "locals",
 ];
 
+/// Additional Python reflection/dynamic helpers rejected in static `.py` mode (`RES011`).
+pub const FORBIDDEN_PY_DYNAMIC: &[&str] = &[
+    "__import__",
+    "vars",
+    "dir",
+    "compile",
+    "breakpoint",
+];
+
 pub fn resolve_program(
     entry_path: &Path,
     entry_src: String,
@@ -109,27 +118,31 @@ fn load_imports(
             continue;
         }
 
-        let rel_path = imp.module.join("/") + ".oxp";
-        let mut candidates = vec![base_dir.join(&rel_path)];
-        if let Some(stdlib) = stdlib_dir {
-            candidates.push(stdlib.join(&rel_path));
-            if imp.module[0] == "stdlib" && imp.module.len() > 1 {
-                let stripped = imp.module[1..].join("/") + ".oxp";
-                candidates.push(stdlib.join(stripped));
+        let rel_base = imp.module.join("/");
+        let mut candidates = Vec::new();
+        for ext in [".oxp", ".py"] {
+            let rel_path = format!("{rel_base}{ext}");
+            candidates.push(base_dir.join(&rel_path));
+            if let Some(stdlib) = stdlib_dir {
+                candidates.push(stdlib.join(&rel_path));
+                if imp.module[0] == "stdlib" && imp.module.len() > 1 {
+                    let stripped = format!("{}{ext}", imp.module[1..].join("/"));
+                    candidates.push(stdlib.join(stripped));
+                }
             }
+            // Also probe default sibling `stdlib-oxp/` relative to working dir.
+            candidates.push(PathBuf::from("stdlib-oxp").join(&rel_path));
         }
-        // Also probe default sibling `stdlib-oxp/` relative to working dir.
-        candidates.push(PathBuf::from("stdlib-oxp").join(&rel_path));
 
         let Some(found) = candidates.into_iter().find(|p| p.is_file()) else {
-            // If it isn't a local `.oxp` file, emit a clear module-not-found error.
+            // If it isn't a local `.oxp`/`.py` module, emit a clear module-not-found error.
             diagnostics.push(
                 Diagnostic::error(
                     "RES002",
                     format!("cannot find module '{}'", imp.module.join(".")),
                     imp.span,
                 )
-                .with_help("ensure the `.oxp` module exists relative to the entry file or in `stdlib-oxp/`"),
+                .with_help("ensure the `.oxp` or `.py` module exists relative to the entry file or in `stdlib-oxp/`"),
             );
             continue;
         };
@@ -397,6 +410,23 @@ impl<'a> FnResolver<'a> {
     fn resolve_fn(&mut self, f: &FnDef) {
         self.push_scope();
         for p in &f.params {
+            if self.module.source_kind == crate::cache::SourceKind::Py
+                && p.self_kind.is_none()
+                && p.ty.is_none()
+                && p.name != "self"
+            {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "RES012",
+                        format!(
+                            "parameter '{}' in '.py' mode requires a static type annotation",
+                            p.name
+                        ),
+                        p.span,
+                    )
+                    .with_help("annotate the parameter explicitly, e.g. `def f(x: int) -> int:`"),
+                );
+            }
             self.bind_param(p);
         }
         self.resolve_block(&f.body);
@@ -457,6 +487,30 @@ impl<'a> FnResolver<'a> {
                         }
                     }
                     other => {
+                        if let Expr::Field { object, .. } = other
+                            && let Expr::Ident(root_name, _) = object.as_ref()
+                        {
+                            let is_imported_mod = self.module.symbols.imports.iter().any(|imp| {
+                                imp.alias.as_deref() == Some(root_name.as_str())
+                                    || imp.module.last().map(|s| s.as_str())
+                                        == Some(root_name.as_str())
+                            });
+                            let is_type = self.module.symbols.is_struct(root_name)
+                                || self.module.symbols.enums.contains_key(root_name)
+                                || self.module.symbols.traits.contains(root_name);
+                            if is_imported_mod || is_type {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "RES011",
+                                        format!(
+                                            "monkey-patching attribute on '{root_name}' is forbidden in Oxpy"
+                                        ),
+                                        *span,
+                                    )
+                                    .with_help("define static fields or methods directly inside the struct/module declaration"),
+                                );
+                            }
+                        }
                         if let Some(root) = extract_root_ident(other) {
                             self.mark_mutated(&root);
                         }
@@ -709,14 +763,22 @@ fn check_forbidden_expr(expr: &Expr, diagnostics: &mut Vec<Diagnostic>) {
             Expr::Ident(name, span) if is_forbidden_builtin(name) => {
                 emit_forbidden_diag(name, *span, diagnostics);
             }
+            Expr::Ident(name, span) if FORBIDDEN_PY_DYNAMIC.contains(&name.as_str()) => {
+                emit_forbidden_py_dynamic_diag(name, *span, diagnostics);
+            }
             Expr::Field { field, .. } if is_forbidden_builtin(field) => {
                 emit_forbidden_diag(field, callee.span(), diagnostics);
             }
+            Expr::Field { field, .. } if FORBIDDEN_PY_DYNAMIC.contains(&field.as_str()) => {
+                emit_forbidden_py_dynamic_diag(field, callee.span(), diagnostics);
+            }
             Expr::Path(parts, span) => {
-                if let Some(last) = parts.last()
-                    && is_forbidden_builtin(last)
-                {
-                    emit_forbidden_diag(last, *span, diagnostics);
+                if let Some(last) = parts.last() {
+                    if is_forbidden_builtin(last) {
+                        emit_forbidden_diag(last, *span, diagnostics);
+                    } else if FORBIDDEN_PY_DYNAMIC.contains(&last.as_str()) {
+                        emit_forbidden_py_dynamic_diag(last, *span, diagnostics);
+                    }
                 }
             }
             _ => {}
@@ -726,6 +788,17 @@ fn check_forbidden_expr(expr: &Expr, diagnostics: &mut Vec<Diagnostic>) {
         }
         _ => {}
     }
+}
+
+fn emit_forbidden_py_dynamic_diag(name: &str, span: Span, diagnostics: &mut Vec<Diagnostic>) {
+    diagnostics.push(
+        Diagnostic::error(
+            "RES011",
+            format!("dynamic Python helper '{name}' is unsupported in Oxpy static mode"),
+            span,
+        )
+        .with_help("remove dynamic reflection/import calls for native compilation, or run this script with `rpy` or `python3`"),
+    );
 }
 
 fn check_forbidden_expr_recursive(expr: &Expr, diagnostics: &mut Vec<Diagnostic>) {
@@ -871,7 +944,7 @@ fn emit_forbidden_diag(name: &str, span: Span, diagnostics: &mut Vec<Diagnostic>
         )
         .with_label(format!("'{name}' relies on runtime reflection or dynamic code execution"))
         .with_note("Oxpy guarantees static typing, ownership checking, and zero runtime eval/reflection")
-        .with_help("use typed structs, enums, traits, match expressions, or explicit HashMap lookups instead"),
+        .with_help("use typed structs, enums, traits, match expressions, or explicit dict lookups; for dynamic Python, run with `rpy` or `python3`"),
     );
 }
 

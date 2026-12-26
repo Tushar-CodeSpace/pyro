@@ -111,6 +111,12 @@ impl Parser {
         let mut items = Vec::new();
         self.skip_newlines();
         while !matches!(self.peek_kind(), TokenKind::Eof) {
+            // Allow standard Python `if __name__ == "__main__": main()` entrypoint guard.
+            if self.check(&TokenKind::If) {
+                self.skip_python_main_guard()?;
+                self.skip_newlines();
+                continue;
+            }
             items.push(self.parse_item()?);
             self.skip_newlines();
         }
@@ -119,6 +125,74 @@ impl Parser {
             items,
             span: start.merge(end),
         })
+    }
+
+    /// Accepts only `if __name__ == "__main__": main()` (or `pass`) at module top level;
+    /// arbitrary top-level imperative code is rejected loudly with `PAR010`.
+    fn skip_python_main_guard(&mut self) -> Result<(), Diagnostic> {
+        let start = self.expect(&TokenKind::If, "'if'")?.span;
+        let is_name_guard = match (
+            self.peek_kind(),
+            self.peek_at_kind(1),
+            self.peek_at_kind(2),
+        ) {
+            (
+                TokenKind::Ident(ident),
+                Some(TokenKind::EqEq),
+                Some(TokenKind::Str(lit)),
+            ) if ident == "__name__" && lit == "__main__" => true,
+            _ => false,
+        };
+        if !is_name_guard {
+            return Err(Diagnostic::error(
+                "PAR010",
+                "only `if __name__ == \"__main__\":` is allowed as a top-level `if` statement",
+                start,
+            )
+            .with_help("move top-level logic inside `def main():`"));
+        }
+        self.advance(); // __name__
+        self.advance(); // ==
+        self.advance(); // "__main__"
+        self.expect(&TokenKind::Colon, "':'")?;
+        self.expect(&TokenKind::Newline, "newline")?;
+        self.expect(&TokenKind::Indent, "indented __main__ block")?;
+        self.skip_newlines();
+        while !matches!(self.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
+            let stmt_span = self.peek().span;
+            if self.eat(&TokenKind::Pass) {
+                self.expect_newline_or_eof()?;
+                self.skip_newlines();
+                continue;
+            }
+            if matches!(
+                (
+                    self.peek_kind(),
+                    self.peek_at_kind(1),
+                    self.peek_at_kind(2),
+                ),
+                (
+                    TokenKind::Ident(name),
+                    Some(TokenKind::LParen),
+                    Some(TokenKind::RParen),
+                ) if name == "main"
+            ) {
+                self.advance();
+                self.advance();
+                self.advance();
+                self.expect_newline_or_eof()?;
+                self.skip_newlines();
+                continue;
+            }
+            return Err(Diagnostic::error(
+                "PAR010",
+                "unsupported statement inside `if __name__ == \"__main__\":` guard",
+                stmt_span,
+            )
+            .with_help("keep the guard body to `main()` or `pass`"));
+        }
+        self.expect(&TokenKind::Dedent, "dedent")?;
+        Ok(())
     }
 
     fn parse_item(&mut self) -> Result<Item, Diagnostic> {

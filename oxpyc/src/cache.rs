@@ -16,6 +16,34 @@ const MAGIC: &[u8; 7] = b"OXPYBC\0";
 /// Public wire format version shared across Stage-1 and Stage-2 backends.
 pub const CACHE_FORMAT_VERSION: u32 = 2;
 
+/// Identifies input source syntax/mode so `.oxp` and `.py` cache entries never collide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SourceKind {
+    Oxp = 0,
+    Py = 1,
+}
+
+impl SourceKind {
+    pub fn from_path(path: &Path) -> Result<Self, String> {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("oxp") => Ok(SourceKind::Oxp),
+            Some("py") => Ok(SourceKind::Py),
+            other => Err(format!(
+                "unsupported input extension '{}'; expected '.oxp' or '.py'",
+                other.unwrap_or("<none>")
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SourceKind::Oxp => "oxp",
+            SourceKind::Py => "py",
+        }
+    }
+}
+
 /// Identifies which lowering backend produced a cached artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -55,10 +83,11 @@ fn rustc_version_text() -> &'static str {
     })
 }
 
-/// Computes a deterministic toolchain fingerprint from explicit backend and env values
-/// so unit tests and Stage-2 backends share one contract.
-pub fn toolchain_fingerprint_with_backend(
+/// Computes a deterministic toolchain fingerprint from explicit backend, source kind,
+/// and env values so unit tests and Stage-2 backends share one contract.
+pub fn toolchain_fingerprint_with_source_kind(
     backend: BackendKind,
+    source_kind: SourceKind,
     rustflags: Option<&str>,
     encoded_rustflags: Option<&str>,
     target: Option<&str>,
@@ -71,6 +100,8 @@ pub fn toolchain_fingerprint_with_backend(
     raw.push_str(&VERIFIER_CONTRACT_VERSION.to_string());
     raw.push_str("\nbackend:");
     raw.push_str(backend.as_str());
+    raw.push_str("\nsource_kind:");
+    raw.push_str(source_kind.as_str());
     raw.push('\n');
     raw.push_str(rustc_version_text());
     raw.push_str("\nRUSTFLAGS=");
@@ -84,14 +115,34 @@ pub fn toolchain_fingerprint_with_backend(
     source_hash(&raw)
 }
 
+/// Computes a deterministic toolchain fingerprint from explicit backend/env values
+/// (defaulting to `SourceKind::Oxp` for callers that do not distinguish source mode).
+pub fn toolchain_fingerprint_with_backend(
+    backend: BackendKind,
+    rustflags: Option<&str>,
+    encoded_rustflags: Option<&str>,
+    target: Option<&str>,
+    target_isa: Option<&str>,
+) -> u64 {
+    toolchain_fingerprint_with_source_kind(
+        backend,
+        SourceKind::Oxp,
+        rustflags,
+        encoded_rustflags,
+        target,
+        target_isa,
+    )
+}
+
 /// Computes a Stage-1 toolchain fingerprint from explicit env values.
 pub fn toolchain_fingerprint_with_env(
     rustflags: Option<&str>,
     encoded_rustflags: Option<&str>,
     target: Option<&str>,
 ) -> u64 {
-    toolchain_fingerprint_with_backend(
+    toolchain_fingerprint_with_source_kind(
         BackendKind::RustcStage1,
+        SourceKind::Oxp,
         rustflags,
         encoded_rustflags,
         target,
@@ -99,21 +150,27 @@ pub fn toolchain_fingerprint_with_env(
     )
 }
 
-/// Returns a deterministic fingerprint for the active `oxpyc` + `rustc` toolchain
-/// and build-affecting environment variables (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`,
-/// `TARGET`, and `OXPY_TARGET_ISA`).
-pub fn toolchain_fingerprint() -> u64 {
+/// Returns a deterministic fingerprint for the active `oxpyc` + `rustc` toolchain,
+/// `source_kind`, and build-affecting environment variables (`RUSTFLAGS`,
+/// `CARGO_ENCODED_RUSTFLAGS`, `TARGET`, and `OXPY_TARGET_ISA`).
+pub fn toolchain_fingerprint_for_source(source_kind: SourceKind) -> u64 {
     let rustflags = env::var("RUSTFLAGS").ok();
     let encoded = env::var("CARGO_ENCODED_RUSTFLAGS").ok();
     let target = env::var("TARGET").ok();
     let target_isa = env::var("OXPY_TARGET_ISA").ok();
-    toolchain_fingerprint_with_backend(
+    toolchain_fingerprint_with_source_kind(
         BackendKind::RustcStage1,
+        source_kind,
         rustflags.as_deref(),
         encoded.as_deref(),
         target.as_deref(),
         target_isa.as_deref(),
     )
+}
+
+/// Returns a Stage-1 fingerprint defaulting to `SourceKind::Oxp`.
+pub fn toolchain_fingerprint() -> u64 {
+    toolchain_fingerprint_for_source(SourceKind::Oxp)
 }
 
 pub struct CacheKeyPaths {
@@ -343,5 +400,29 @@ mod tests {
         assert_ne!(stage1, stage2);
         assert_ne!(stage2, stage2_avx);
         assert_ne!(stage1, stage2_avx);
+    }
+
+    #[test]
+    fn toolchain_fingerprint_sensitive_to_source_kind() {
+        let oxp = toolchain_fingerprint_with_source_kind(
+            BackendKind::RustcStage1,
+            SourceKind::Oxp,
+            None,
+            None,
+            None,
+            None,
+        );
+        let py = toolchain_fingerprint_with_source_kind(
+            BackendKind::RustcStage1,
+            SourceKind::Py,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_ne!(oxp, py);
+        assert_eq!(SourceKind::from_path(Path::new("a.oxp")).unwrap(), SourceKind::Oxp);
+        assert_eq!(SourceKind::from_path(Path::new("a.py")).unwrap(), SourceKind::Py);
+        assert!(SourceKind::from_path(Path::new("a.txt")).is_err());
     }
 }

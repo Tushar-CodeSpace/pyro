@@ -98,7 +98,7 @@ fn run_compile(mode: CommandMode, args: &[String]) -> ExitCode {
     }
 
     let Some(input_path) = input else {
-        eprintln!("error: missing input `.oxp` file");
+        eprintln!("error: missing input '.oxp' or '.py' file");
         print_usage();
         return ExitCode::FAILURE;
     };
@@ -139,11 +139,11 @@ fn run_compile(mode: CommandMode, args: &[String]) -> ExitCode {
 }
 
 fn print_usage() {
-    println!("oxpy 0.1.0 - Oxpy (.oxp) Stage-1 Compiler");
+    println!("oxpy 0.1.0 - Oxpy (.oxp/.py) Stage-1 Compiler");
     println!();
     println!("USAGE:");
-    println!("  oxpy build <file.oxp> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [--cache]");
-    println!("  oxpy run   <file.oxp> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [--cache] [-- <args>...]");
-    println!("  oxpy check <file.oxp> [--emit-rs] [--keep-rs]");
+    println!("  oxpy build <file.oxp|file.py> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [--cache]");
+    println!("  oxpy run   <file.oxp|file.py> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [--cache] [-- <args>...]");
+    println!("  oxpy check <file.oxp|file.py> [--emit-rs] [--keep-rs]");
     println!("  oxpy fmt   <file-or-dir>... [--check]");
 }
