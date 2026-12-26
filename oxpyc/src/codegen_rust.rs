@@ -129,11 +129,19 @@ impl Emitter {
         }
     }
 
-    fn emit_import(&mut self, imp: &ImportItem, _module: &IrModule, in_submodule: bool) {
+    fn emit_import(&mut self, imp: &ImportItem, module: &IrModule, in_submodule: bool) {
         let is_rust_std = matches!(
             imp.module.first().map(|s| s.as_str()),
             Some("std" | "core" | "alloc")
         );
+
+        // Built-in static `.py` math shim calls are rewritten inline (no `use math::...`).
+        if module.source_kind == SourceKind::Py
+            && imp.relative_level == 0
+            && imp.module == ["math"]
+        {
+            return;
+        }
 
         // Inline local modules are already emitted at crate root as `pub mod <name> { ... }`.
         // For `from . import helper`, sibling modules are directly visible via `use super::*;`.
@@ -813,6 +821,20 @@ impl Emitter {
                 args,
                 ..
             } => {
+                // Rewrite built-in static `.py` math shim calls like `math.floor(x)` inline.
+                if module.source_kind == SourceKind::Py
+                    && args.len() == 1
+                    && let Expr::Ident(name, _) = receiver.as_ref()
+                    && module.symbols.imports.iter().any(|imp| {
+                        imp.relative_level == 0
+                            && imp.module == ["math"]
+                            && imp.alias.as_deref().unwrap_or("math") == name.as_str()
+                    })
+                    && let Some(rendered) =
+                        fmt_py_math_call(method, &self.fmt_expr(&args[0].value, module))
+                {
+                    return rendered;
+                }
                 // Rewrite `Enum.Variant(args)` to `Enum::Variant(args)` when receiver is an enum.
                 if let Expr::Ident(name, _) = receiver.as_ref() {
                     if module.symbols.is_enum_variant(name, method) {
@@ -996,6 +1018,44 @@ impl Emitter {
                 "abs" if args.len() == 1 => {
                     return format!("({}).abs()", self.fmt_expr(&args[0].value, module));
                 }
+                "min" if args.len() == 2 => {
+                    return format!(
+                        "std::cmp::min({}, {})",
+                        self.fmt_expr(&args[0].value, module),
+                        self.fmt_expr(&args[1].value, module)
+                    );
+                }
+                "max" if args.len() == 2 => {
+                    return format!(
+                        "std::cmp::max({}, {})",
+                        self.fmt_expr(&args[0].value, module),
+                        self.fmt_expr(&args[1].value, module)
+                    );
+                }
+                other if module.source_kind == SourceKind::Py && args.len() == 1 && args[0].name.is_none() => {
+                    let target_math = module.symbols.imports.iter().find_map(|imp| {
+                        if imp.relative_level != 0 || imp.module != ["math"] {
+                            return None;
+                        }
+                        imp.names.as_ref()?.iter().find_map(|n| {
+                            let local = n.alias.as_deref().unwrap_or(n.name.as_str());
+                            (local == other).then_some(n.name.as_str())
+                        })
+                    });
+                    if let Some(math_fn) = target_math
+                        && let Some(rendered) =
+                            fmt_py_math_call(math_fn, &self.fmt_expr(&args[0].value, module))
+                    {
+                        return rendered;
+                    }
+                    // Fall through to normal call emission if not a static math import.
+                    let callee_str = self.fmt_expr(callee, module);
+                    let rendered: Vec<String> = args
+                        .iter()
+                        .map(|a| self.fmt_expr(&a.value, module))
+                        .collect();
+                    return format!("{callee_str}({})", rendered.join(", "));
+                }
                 "assert" if args.len() == 1 => {
                     return format!("assert!({})", self.fmt_expr(&args[0].value, module));
                 }
@@ -1038,6 +1098,17 @@ impl Emitter {
             .map(|a| self.fmt_expr(&a.value, module))
             .collect();
         format!("{callee_str}({})", rendered.join(", "))
+    }
+}
+
+fn fmt_py_math_call(func_name: &str, arg: &str) -> Option<String> {
+    match func_name {
+        "floor" => Some(format!("((({arg}) as f64).floor() as i64)")),
+        "ceil" => Some(format!("((({arg}) as f64).ceil() as i64)")),
+        "trunc" => Some(format!("((({arg}) as f64).trunc() as i64)")),
+        "sqrt" => Some(format!("((({arg}) as f64).sqrt())")),
+        "fabs" => Some(format!("((({arg}) as f64).abs())")),
+        _ => None,
     }
 }
 

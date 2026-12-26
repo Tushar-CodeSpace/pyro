@@ -1384,3 +1384,81 @@ if __name__ == \"__main__\":
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn py_math_shim_and_package_container_return_match_python3() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("oxpy_math_pkg_{}_{stamp}", std::process::id()));
+    let pkg = root.join("stats");
+    fs::create_dir_all(&pkg).expect("create stats pkg");
+
+    fs::write(
+        pkg.join("__init__.py"),
+        "\
+from math import floor, ceil, trunc, sqrt, fabs
+
+def summarize(x: float) -> list[int]:
+    out: list[int] = [floor(x), ceil(x), trunc(x), min(floor(x), 0), max(ceil(x), 5)]
+    out.append(int(sqrt(9.0) + fabs(-2.0)))
+    return out
+",
+    )
+    .expect("write stats/__init__.py");
+
+    let main_py = root.join("main.py");
+    fs::write(
+        &main_py,
+        "\
+import math
+from stats import summarize
+
+def main():
+    vals: list[int] = summarize(-3.2)
+    total: int = math.floor(2.9) + math.ceil(1.1)
+    for v in vals:
+        total += v
+    print(total)
+
+if __name__ == \"__main__\":
+    main()
+",
+    )
+    .expect("write main.py");
+
+    let ox_out = run_oxpy(&["run", root.to_str().unwrap()]);
+    assert!(
+        ox_out.status.success(),
+        "oxpy run failed:\n{}",
+        String::from_utf8_lossy(&ox_out.stderr)
+    );
+    let py_out = Command::new("python3")
+        .arg(&main_py)
+        .output()
+        .expect("run python3");
+    assert!(
+        py_out.status.success(),
+        "python3 failed:\n{}",
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ox_out.stdout).trim(),
+        String::from_utf8_lossy(&py_out.stdout).trim()
+    );
+    assert_eq!(String::from_utf8_lossy(&ox_out.stdout).trim(), "0");
+
+    // Unsupported math symbol must still fail loudly with RES002.
+    let bad_math = root.join("bad_math.py");
+    fs::write(&bad_math, "from math import sin\n\ndef main():\n    print(sin(1.0))\n").unwrap();
+    let bad_out = run_oxpy(&["check", bad_math.to_str().unwrap()]);
+    let bad_err = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(!bad_out.status.success());
+    assert!(
+        bad_err.contains("RES002") && bad_err.contains("sin"),
+        "expected RES002 for unsupported math symbol, got:\n{bad_err}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
