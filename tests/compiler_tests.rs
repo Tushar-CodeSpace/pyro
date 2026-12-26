@@ -1006,3 +1006,130 @@ fn py_rejects_usize_i64_mismatch_before_rustc() {
         let _ = fs::remove_dir_all(dir);
     }
 }
+
+#[test]
+fn stage2_contract_reexports_are_accessible_at_crate_root() {
+    use oxpyc::{
+        BackendKind, CACHE_FORMAT_VERSION, SourceKind, SourceMap, VERIFIER_CONTRACT_VERSION,
+        toolchain_fingerprint_with_backend, verify_program,
+    };
+
+    assert_eq!(CACHE_FORMAT_VERSION, 2);
+    assert_eq!(VERIFIER_CONTRACT_VERSION, 1);
+    assert_eq!(SourceKind::Py.as_str(), "py");
+    assert_eq!(BackendKind::CraneliftStage2.as_str(), "cranelift-stage2");
+
+    let fp = toolchain_fingerprint_with_backend(
+        BackendKind::CraneliftStage2,
+        None,
+        None,
+        Some("x86_64-unknown-linux-gnu"),
+        Some("x86-64-v3"),
+    );
+    assert_ne!(fp, 0);
+
+    let mut sm = SourceMap::new();
+    let ir = oxpyc::resolver::resolve_program(
+        Path::new("contract.py"),
+        "def main():\n    pass\n".to_string(),
+        &mut sm,
+        None,
+    )
+    .expect("resolve valid contract snippet");
+    assert!(verify_program(&ir).is_ok());
+}
+
+#[test]
+fn py_dict_fstring_and_len_edge_cases() {
+    // Integer-keyed dict subscript inside f-strings must match python3.
+    let src = "\
+def main():
+    counts: dict[int, int] = {0: 11, 2: 33}
+    counts[2] += 7
+    k: int = 2
+    print(f\"a={counts[0]} b={counts[k]} n={len(counts)}\")
+
+if __name__ == \"__main__\":
+    main()
+";
+    let file = temp_oxp_file("py_dict_fstr.py", src);
+    let oxpy_out = run_oxpy(&["run", file.to_str().unwrap()]);
+    assert!(
+        oxpy_out.status.success(),
+        "py_dict_fstr failed:\n{}",
+        String::from_utf8_lossy(&oxpy_out.stderr)
+    );
+    let py_out = Command::new("python3")
+        .arg(&file)
+        .output()
+        .expect("run python3 on py_dict_fstr.py");
+    assert!(py_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&oxpy_out.stdout).trim(),
+        String::from_utf8_lossy(&py_out.stdout).trim()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&oxpy_out.stdout).trim(),
+        "a=11 b=40 n=2"
+    );
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+
+    // Mixing len(nums) (i64) with nums.len() (usize) in a comparison must trigger RES013.
+    let cmp_src = "\
+def main():
+    nums: list[int] = [1, 2]
+    if len(nums) == nums.len():
+        print(1)
+";
+    let cmp_file = temp_oxp_file("py_len_cmp.py", cmp_src);
+    let cmp_out = run_oxpy(&["check", cmp_file.to_str().unwrap()]);
+    let cmp_stderr = String::from_utf8_lossy(&cmp_out.stderr);
+    assert!(!cmp_out.status.success());
+    assert!(
+        cmp_stderr.contains("RES013") && cmp_stderr.contains(":3:8"),
+        "expected RES013 at :3:8, got:\n{cmp_stderr}"
+    );
+    assert!(!cmp_stderr.contains("E0308"));
+    let _ = fs::remove_dir_all(cmp_file.parent().unwrap());
+}
+
+#[test]
+fn py_main_guard_rejects_invalid_forms_with_par010() {
+    let cases = [
+        (
+            "guard_top_if.py",
+            "def main():\n    pass\n\nif True:\n    main()\n",
+            ":4:1",
+        ),
+        (
+            "guard_assign.py",
+            "def main():\n    pass\n\nif __name__ == \"__main__\":\n    x = 1\n",
+            ":5:5",
+        ),
+        (
+            "guard_other_fn.py",
+            "def helper():\n    pass\n\ndef main():\n    pass\n\nif __name__ == \"__main__\":\n    helper()\n",
+            ":8:5",
+        ),
+    ];
+
+    for (name, src, span) in cases {
+        let file = temp_oxp_file(name, src);
+        let dir = file.parent().unwrap();
+        let out_bin = dir.join("no_guard_bin");
+        let out = run_oxpy(&[
+            "build",
+            file.to_str().unwrap(),
+            "-o",
+            out_bin.to_str().unwrap(),
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}: expected PAR010 failure");
+        assert!(
+            stderr.contains("PAR010") && stderr.contains(span),
+            "{name}: expected PAR010 at {span}, got:\n{stderr}"
+        );
+        assert!(!out_bin.exists(), "{name}: partial binary should not exist");
+        let _ = fs::remove_dir_all(dir);
+    }
+}
