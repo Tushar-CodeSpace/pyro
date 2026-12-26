@@ -1102,11 +1102,21 @@ impl Emitter {
 }
 
 fn fmt_py_math_call(func_name: &str, arg: &str) -> Option<String> {
+    // Edge-case contract (codegen-only; `VER001`-`VER006` remain unchanged):
+    // - `arg` is evaluated once and widened with `as f64` (exact for integers with |x| <= 2^53).
+    // - `floor`, `ceil`, `trunc`: reject NaN (`ValueError`), +-inf (`OverflowError`), and rounded
+    //   values outside the exact i64 range [-2^63, 2^63) (`OverflowError`) instead of Rust's
+    //   silent saturating `f64 as i64` cast.
+    // - `sqrt`: reject negative inputs including `-inf` (`ValueError`), while preserving NaN,
+    //   `+inf`, `+0.0`, and `-0.0`.
+    // - `fabs`: IEEE 754 `f64::abs` matches Python 3 on NaN, +-inf, and `-0.0 -> +0.0`.
     match func_name {
-        "floor" => Some(format!("((({arg}) as f64).floor() as i64)")),
-        "ceil" => Some(format!("((({arg}) as f64).ceil() as i64)")),
-        "trunc" => Some(format!("((({arg}) as f64).trunc() as i64)")),
-        "sqrt" => Some(format!("((({arg}) as f64).sqrt())")),
+        "floor" | "ceil" | "trunc" => Some(format!(
+            "{{ let __oxpy_x = ({arg}) as f64; if __oxpy_x.is_nan() {{ panic!(\"ValueError: cannot convert float NaN to integer\"); }} if __oxpy_x.is_infinite() {{ panic!(\"OverflowError: cannot convert float infinity to integer\"); }} let __oxpy_r = __oxpy_x.{func_name}(); if !(__oxpy_r >= -9223372036854775808.0_f64 && __oxpy_r < 9223372036854775808.0_f64) {{ panic!(\"OverflowError: math.{func_name} result out of i64 range\"); }} __oxpy_r as i64 }}"
+        )),
+        "sqrt" => Some(format!(
+            "{{ let __oxpy_x = ({arg}) as f64; if __oxpy_x < 0.0_f64 {{ panic!(\"ValueError: expected a nonnegative input, got {{}}\", __oxpy_x); }} __oxpy_x.sqrt() }}"
+        )),
         "fabs" => Some(format!("((({arg}) as f64).abs())")),
         _ => None,
     }

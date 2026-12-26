@@ -47,6 +47,10 @@ Circular imports across modules or packages fail with `RES010`.
 ## Built-In Static Shims (`.py` Mode)
 
 - **`math` subset:** `import math` (or `import math as m`) and `from math import floor, ceil, trunc, sqrt, fabs` (including aliases) lower directly to Rust float/int intrinsics with zero CPython fallback. Unsupported `math` symbols fail with `RES002`.
+  - **Edge-case contract:** Arguments are evaluated once and widened via `as f64` (exact for integers with `|x| <= 2^53`; larger `int` values may lose precision). `VER001`-`VER006` rules are unchanged because these guards live in Rust codegen.
+  - `floor`, `ceil`, `trunc`: return `int` (`i64`) within `[-2^63, 2^63)`. Panics with `ValueError` on `NaN`, `OverflowError` on `+inf`/`-inf`, and `OverflowError` when the rounded value falls outside `[-2^63, 2^63)` (avoiding Rust's silent saturating `f64 as i64` cast).
+  - `sqrt`: panics with `ValueError` on negative inputs (including `-inf`), and preserves `NaN`, `+inf`, `+0.0`, and `-0.0` per IEEE 754 / Python 3.
+  - `fabs`: lowers to `f64::abs`, matching Python 3 on `NaN`, `+inf`, `-inf`, and `-0.0 -> +0.0`.
 - **Two-argument `min(a, b)` / `max(a, b)`:** Lower directly to `std::cmp::min` / `std::cmp::max`.
 - Other CPython stdlib modules (`os`, `sys`, `json`, `re`, `pathlib`) remain rejected with targeted `RES002` guidance.
 
