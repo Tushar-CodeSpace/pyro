@@ -33,15 +33,19 @@ Ambient `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` are intentionally not forwarde
 
 ### `oxpy-rt`
 
-`oxpy-rt/Cargo.toml` is strictly `std`-only. It separates unwinding Rust functions (`floor_div_i64`, `mod_i64`) from strict C-ABI wrappers (`oxpy_rt_floor_div_i64`, `oxpy_rt_mod_i64`, `RUNTIME_ABI_VERSION = 1`). All four sign quadrants, zero-divisor panics (`ZeroDivisionError`), and `i64::MIN / -1` (`OverflowError` for `//`, `0` for `%`) are covered by unit tests.
+`oxpy-rt/Cargo.toml` is strictly `std`-only. It separates unwinding Rust functions (`floor_div_i64`, `mod_i64`, `list_*`, `dict_*`) from strict C-ABI wrappers (`RUNTIME_ABI_VERSION = 2`):
+
+- Integer helpers: `oxpy_rt_floor_div_i64`, `oxpy_rt_mod_i64` (all four sign quadrants, `ZeroDivisionError`, `i64::MIN / -1`).
+- Opaque container handles: `OxpyListI64` (`Vec<i64>`) with `oxpy_rt_list_{new,push,get,set,len,free}` and `OxpyDictI64` (`HashMap<i64, i64>`) with `oxpy_rt_dict_{new,set,get,len,free}` (explicit `IndexError`/`KeyError` panics and null-safe `*_free`).
 
 ### `oxpy-backend-cranelift`
 
-Isolated Cranelift `0.139.1` JIT backend implementing slice-0 lowering:
+Isolated Cranelift `0.139.1` JIT backend implementing slices 0 and 1:
 
 - Consumes `oxpyc`'s crate-root contract and enforces `oxpyc::verify_program(&ir)` before emitting IR.
-- Links `oxpy_rt_floor_div_i64` and `oxpy_rt_mod_i64` into `JITBuilder`.
-- Lowers pure `i64` functions (0..=2 args, literals, locals, `=`/`+=`/`-=`/`*=`/`/=`/`%=`, `+`/`-`/`*`/`//`/`%`, comparisons, `and`/`or`/`not`, `if`/`elif`/`else`, conditional expressions, `return`, `pass`).
+- Links `oxpy_rt_floor_div_i64`, `oxpy_rt_mod_i64`, `oxpy_rt_list_*`, and `oxpy_rt_dict_*` into `JITBuilder`.
+- Lowers pure `i64` functions (0..=2 args, literals, locals, `=`/`+=`/`-=`/`*=`/`/=`/`%=`, `+`/`-`/`*`/`//`/`%`, comparisons, `and`/`or`/`not`, `if`/`elif`/`else`, `while` loops with `break`/`continue`, conditional expressions, `return`, `pass`).
+- Lowers local opaque `list[int]` (`.append`, subscript read/write/compound `op=`, `len`) and `dict[int, int]` (`{}`, subscript read/write/compound `op=`, `len`), freeing live handles on every function exit and before container reassignments.
 - Verified by 3-way differential parity tests against Stage-1 `oxpyc` and `python3`.
 
 ## `.oxpy-cache/` v2 Wire Format

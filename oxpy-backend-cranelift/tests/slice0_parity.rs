@@ -7,7 +7,7 @@ use oxpyc::{BackendKind, CACHE_FORMAT_VERSION, SourceKind, VERIFIER_CONTRACT_VER
 #[test]
 fn stage2_fingerprint_and_contract_isolation() {
     assert_eq!(contract_versions(), (CACHE_FORMAT_VERSION, VERIFIER_CONTRACT_VERSION));
-    assert_eq!(oxpy_rt::RUNTIME_ABI_VERSION, 1);
+    assert_eq!(oxpy_rt::RUNTIME_ABI_VERSION, 2);
 
     let s1 = toolchain_fingerprint_with_backend(
         BackendKind::RustcStage1,
