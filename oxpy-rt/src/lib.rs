@@ -2,8 +2,11 @@
 //! Provides exact Python-compatible integer operations without pulling dependencies
 //! into the zero-dependency `oxpyc` compiler crate.
 
+use std::collections::HashMap;
+
 /// Version of the `oxpy-rt` C-ABI contract consumed by Stage-2 backends.
-pub const RUNTIME_ABI_VERSION: u32 = 1;
+/// v2 adds opaque `list[i64]` and `dict[i64, i64]` heap-container helpers.
+pub const RUNTIME_ABI_VERSION: u32 = 2;
 
 /// Python floor division (`a // b`) rounding toward negative infinity.
 pub fn floor_div_i64(a: i64, b: i64) -> i64 {
@@ -48,6 +51,173 @@ pub extern "C" fn oxpy_rt_floor_div_i64(a: i64, b: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn oxpy_rt_mod_i64(a: i64, b: i64) -> i64 {
     mod_i64(a, b)
+}
+
+/// Opaque heap-allocated `list[int]` (`Vec<i64>`) for Stage-2 backends.
+pub struct OxpyListI64(Vec<i64>);
+
+/// Opaque heap-allocated `dict[int, int]` (`HashMap<i64, i64>`) for Stage-2 backends.
+pub struct OxpyDictI64(HashMap<i64, i64>);
+
+fn check_list_index(len: usize, index: i64) -> usize {
+    if index < 0 || (index as usize) >= len {
+        panic!("IndexError: list index {index} out of range for length {len}");
+    }
+    index as usize
+}
+
+pub fn list_new() -> *mut OxpyListI64 {
+    Box::into_raw(Box::new(OxpyListI64(Vec::new())))
+}
+
+/// # Safety
+/// `list` must be a valid non-null pointer returned by `oxpy_rt_list_new` and not yet freed.
+pub unsafe fn list_push(list: *mut OxpyListI64, value: i64) {
+    assert!(!list.is_null(), "null list pointer in oxpy_rt_list_push");
+    unsafe { (*list).0.push(value) };
+}
+
+/// # Safety
+/// `list` must be a valid non-null pointer returned by `oxpy_rt_list_new` and not yet freed.
+pub unsafe fn list_get(list: *const OxpyListI64, index: i64) -> i64 {
+    assert!(!list.is_null(), "null list pointer in oxpy_rt_list_get");
+    let vec = unsafe { &(*list).0 };
+    let idx = check_list_index(vec.len(), index);
+    vec[idx]
+}
+
+/// # Safety
+/// `list` must be a valid non-null pointer returned by `oxpy_rt_list_new` and not yet freed.
+pub unsafe fn list_set(list: *mut OxpyListI64, index: i64, value: i64) {
+    assert!(!list.is_null(), "null list pointer in oxpy_rt_list_set");
+    let vec = unsafe { &mut (*list).0 };
+    let idx = check_list_index(vec.len(), index);
+    vec[idx] = value;
+}
+
+/// # Safety
+/// `list` must be a valid non-null pointer returned by `oxpy_rt_list_new` and not yet freed.
+pub unsafe fn list_len(list: *const OxpyListI64) -> i64 {
+    assert!(!list.is_null(), "null list pointer in oxpy_rt_list_len");
+    unsafe { (*list).0.len() as i64 }
+}
+
+/// # Safety
+/// `list` must be either null or a valid pointer returned by `oxpy_rt_list_new`, freed at most once.
+pub unsafe fn list_free(list: *mut OxpyListI64) {
+    if !list.is_null() {
+        drop(unsafe { Box::from_raw(list) });
+    }
+}
+
+pub fn dict_new() -> *mut OxpyDictI64 {
+    Box::into_raw(Box::new(OxpyDictI64(HashMap::new())))
+}
+
+/// # Safety
+/// `dict` must be a valid non-null pointer returned by `oxpy_rt_dict_new` and not yet freed.
+pub unsafe fn dict_set(dict: *mut OxpyDictI64, key: i64, value: i64) {
+    assert!(!dict.is_null(), "null dict pointer in oxpy_rt_dict_set");
+    unsafe { (*dict).0.insert(key, value) };
+}
+
+/// # Safety
+/// `dict` must be a valid non-null pointer returned by `oxpy_rt_dict_new` and not yet freed.
+pub unsafe fn dict_get(dict: *const OxpyDictI64, key: i64) -> i64 {
+    assert!(!dict.is_null(), "null dict pointer in oxpy_rt_dict_get");
+    let map = unsafe { &(*dict).0 };
+    match map.get(&key) {
+        Some(&v) => v,
+        None => panic!("KeyError: key {key} not found in dict"),
+    }
+}
+
+/// # Safety
+/// `dict` must be a valid non-null pointer returned by `oxpy_rt_dict_new` and not yet freed.
+pub unsafe fn dict_len(dict: *const OxpyDictI64) -> i64 {
+    assert!(!dict.is_null(), "null dict pointer in oxpy_rt_dict_len");
+    unsafe { (*dict).0.len() as i64 }
+}
+
+/// # Safety
+/// `dict` must be either null or a valid pointer returned by `oxpy_rt_dict_new`, freed at most once.
+pub unsafe fn dict_free(dict: *mut OxpyDictI64) {
+    if !dict.is_null() {
+        drop(unsafe { Box::from_raw(dict) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn oxpy_rt_list_new() -> *mut OxpyListI64 {
+    list_new()
+}
+
+/// # Safety
+/// See [`list_push`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxpy_rt_list_push(list: *mut OxpyListI64, value: i64) {
+    unsafe { list_push(list, value) };
+}
+
+/// # Safety
+/// See [`list_get`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxpy_rt_list_get(list: *const OxpyListI64, index: i64) -> i64 {
+    unsafe { list_get(list, index) }
+}
+
+/// # Safety
+/// See [`list_set`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxpy_rt_list_set(list: *mut OxpyListI64, index: i64, value: i64) {
+    unsafe { list_set(list, index, value) };
+}
+
+/// # Safety
+/// See [`list_len`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxpy_rt_list_len(list: *const OxpyListI64) -> i64 {
+    unsafe { list_len(list) }
+}
+
+/// # Safety
+/// See [`list_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxpy_rt_list_free(list: *mut OxpyListI64) {
+    unsafe { list_free(list) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn oxpy_rt_dict_new() -> *mut OxpyDictI64 {
+    dict_new()
+}
+
+/// # Safety
+/// See [`dict_set`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxpy_rt_dict_set(dict: *mut OxpyDictI64, key: i64, value: i64) {
+    unsafe { dict_set(dict, key, value) };
+}
+
+/// # Safety
+/// See [`dict_get`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxpy_rt_dict_get(dict: *const OxpyDictI64, key: i64) -> i64 {
+    unsafe { dict_get(dict, key) }
+}
+
+/// # Safety
+/// See [`dict_len`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxpy_rt_dict_len(dict: *const OxpyDictI64) -> i64 {
+    unsafe { dict_len(dict) }
+}
+
+/// # Safety
+/// See [`dict_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxpy_rt_dict_free(dict: *mut OxpyDictI64) {
+    unsafe { dict_free(dict) };
 }
 
 #[cfg(test)]
@@ -106,5 +276,46 @@ mod tests {
     #[should_panic(expected = "OverflowError")]
     fn floor_div_min_by_neg_one_panics() {
         let _ = floor_div_i64(i64::MIN, -1);
+    }
+
+    #[test]
+    fn list_and_dict_abi_roundtrip() {
+        unsafe {
+            let l = oxpy_rt_list_new();
+            assert_eq!(oxpy_rt_list_len(l), 0);
+            oxpy_rt_list_push(l, 10);
+            oxpy_rt_list_push(l, 20);
+            oxpy_rt_list_set(l, 0, 15);
+            assert_eq!(oxpy_rt_list_len(l), 2);
+            assert_eq!(oxpy_rt_list_get(l, 0), 15);
+            assert_eq!(oxpy_rt_list_get(l, 1), 20);
+            oxpy_rt_list_free(l);
+            oxpy_rt_list_free(std::ptr::null_mut());
+
+            let d = oxpy_rt_dict_new();
+            assert_eq!(oxpy_rt_dict_len(d), 0);
+            oxpy_rt_dict_set(d, 1, 100);
+            oxpy_rt_dict_set(d, 2, 200);
+            oxpy_rt_dict_set(d, 1, 111);
+            assert_eq!(oxpy_rt_dict_len(d), 2);
+            assert_eq!(oxpy_rt_dict_get(d, 1), 111);
+            assert_eq!(oxpy_rt_dict_get(d, 2), 200);
+            oxpy_rt_dict_free(d);
+            oxpy_rt_dict_free(std::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "IndexError")]
+    fn list_get_oob_panics() {
+        let l = list_new();
+        let _ = unsafe { list_get(l, 0) };
+    }
+
+    #[test]
+    #[should_panic(expected = "KeyError")]
+    fn dict_get_missing_panics() {
+        let d = dict_new();
+        let _ = unsafe { dict_get(d, 99) };
     }
 }
