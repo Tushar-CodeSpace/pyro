@@ -1,10 +1,10 @@
-//! Stage-2 Cranelift JIT lowering backend for Oxpy (slices 0 and 1).
+//! Stage-2 Cranelift JIT lowering backend for Oxpy (slices 0, 1, and 2).
 //!
 //! Consumes `oxpyc`'s crate-root contract (`SourceKind`, `BackendKind`,
 //! `CACHE_FORMAT_VERSION`, `VERIFIER_CONTRACT_VERSION`, `verify_program`,
 //! `toolchain_fingerprint_with_backend`, and `SourceMap`) and links `oxpy-rt`
-//! C-ABI helpers (integer math plus opaque `list[int]` / `dict[int, int]`)
-//! while keeping `oxpyc` and `oxpy-rt` strictly zero-dependency.
+//! C-ABI helpers (integer math plus opaque `list[int]`, `dict[int, int]`, and
+//! `dict[str, int]`) while keeping `oxpyc` and `oxpy-rt` strictly zero-dependency.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,11 +13,13 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, Signature, Type, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use oxpy_rt::{
-    oxpy_rt_dict_free, oxpy_rt_dict_get, oxpy_rt_dict_len, oxpy_rt_dict_new, oxpy_rt_dict_set,
-    oxpy_rt_floor_div_i64, oxpy_rt_list_free, oxpy_rt_list_get, oxpy_rt_list_len, oxpy_rt_list_new,
-    oxpy_rt_list_push, oxpy_rt_list_set, oxpy_rt_mod_i64,
+    OxpyListI64, list_into_vec, oxpy_rt_dict_free, oxpy_rt_dict_get, oxpy_rt_dict_len,
+    oxpy_rt_dict_new, oxpy_rt_dict_set, oxpy_rt_floor_div_i64, oxpy_rt_list_free, oxpy_rt_list_get,
+    oxpy_rt_list_len, oxpy_rt_list_new, oxpy_rt_list_push, oxpy_rt_list_set, oxpy_rt_mod_i64,
+    oxpy_rt_str_dict_free, oxpy_rt_str_dict_get, oxpy_rt_str_dict_len, oxpy_rt_str_dict_new,
+    oxpy_rt_str_dict_set,
 };
 use oxpyc::ast::{AssignOp, BinaryOp, Expr, FnDef, Item, Stmt, TypeExpr, UnaryOp};
 use oxpyc::{
@@ -52,19 +54,28 @@ pub fn stage2_cache_fingerprint(source_kind: SourceKind, target_isa: Option<&str
     )
 }
 
-/// Owns a finalized Cranelift JIT module and exposes compiled `i64` functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetKind {
+    Int,
+    List,
+}
+
+/// Owns a finalized Cranelift JIT module and exposes compiled functions.
 pub struct CompiledJitModule {
     module: JITModule,
-    functions: HashMap<String, (FuncId, usize)>,
+    functions: HashMap<String, (FuncId, usize, RetKind)>,
 }
 
 impl CompiledJitModule {
-    /// Invokes a compiled pure-`i64` function with 0 to 2 arguments.
+    /// Invokes a compiled function returning `int`/`i64` with 0 to 2 arguments.
     pub fn call_i64(&self, name: &str, args: &[i64]) -> Result<i64, String> {
-        let &(func_id, arity) = self
+        let &(func_id, arity, ret_kind) = self
             .functions
             .get(name)
             .ok_or_else(|| format!("compiled function '{name}' not found"))?;
+        if ret_kind != RetKind::Int {
+            return Err(format!("function '{name}' does not return `int`/`i64`"));
+        }
         if args.len() != arity {
             return Err(format!(
                 "function '{name}' expects {arity} argument(s), got {}",
@@ -72,7 +83,7 @@ impl CompiledJitModule {
             ));
         }
         let code_ptr = self.module.get_finalized_function(func_id);
-        // SAFETY: `compile_i64_slice` declares every compiled function with the host
+        // SAFETY: `compile_i64_slice` declares every `RetKind::Int` function with the host
         // C ABI, `arity` `I64` parameters, and one `I64` return value.
         let result = unsafe {
             match arity {
@@ -88,14 +99,49 @@ impl CompiledJitModule {
                     let f: extern "C" fn(i64, i64) -> i64 = std::mem::transmute(code_ptr);
                     f(args[0], args[1])
                 }
-                other => {
-                    return Err(format!(
-                        "unsupported JIT arity {other} (supports 0..=2)"
-                    ));
-                }
+                other => return Err(format!("unsupported JIT arity {other} (supports 0..=2)")),
             }
         };
         Ok(result)
+    }
+
+    /// Invokes a compiled function returning an owned `list[int]`, consuming the handle safely.
+    pub fn call_i64_list(&self, name: &str, args: &[i64]) -> Result<Vec<i64>, String> {
+        let &(func_id, arity, ret_kind) = self
+            .functions
+            .get(name)
+            .ok_or_else(|| format!("compiled function '{name}' not found"))?;
+        if ret_kind != RetKind::List {
+            return Err(format!("function '{name}' does not return `list[int]`"));
+        }
+        if args.len() != arity {
+            return Err(format!(
+                "function '{name}' expects {arity} argument(s), got {}",
+                args.len()
+            ));
+        }
+        let code_ptr = self.module.get_finalized_function(func_id);
+        // SAFETY: `compile_i64_slice` declares every `RetKind::List` function returning an
+        // owned `*mut OxpyListI64` that is not freed on exit (ownership transfers here).
+        let raw = unsafe {
+            match arity {
+                0 => {
+                    let f: extern "C" fn() -> *mut OxpyListI64 = std::mem::transmute(code_ptr);
+                    f()
+                }
+                1 => {
+                    let f: extern "C" fn(i64) -> *mut OxpyListI64 = std::mem::transmute(code_ptr);
+                    f(args[0])
+                }
+                2 => {
+                    let f: extern "C" fn(i64, i64) -> *mut OxpyListI64 =
+                        std::mem::transmute(code_ptr);
+                    f(args[0], args[1])
+                }
+                other => return Err(format!("unsupported JIT arity {other} (supports 0..=2)")),
+            }
+        };
+        Ok(unsafe { list_into_vec(raw) })
     }
 }
 
@@ -113,6 +159,11 @@ struct RtIds {
     dict_get: FuncId,
     dict_len: FuncId,
     dict_free: FuncId,
+    str_dict_new: FuncId,
+    str_dict_set: FuncId,
+    str_dict_get: FuncId,
+    str_dict_len: FuncId,
+    str_dict_free: FuncId,
 }
 
 struct RtRefs {
@@ -129,6 +180,11 @@ struct RtRefs {
     dict_get: FuncRef,
     dict_len: FuncRef,
     dict_free: FuncRef,
+    str_dict_new: FuncRef,
+    str_dict_set: FuncRef,
+    str_dict_get: FuncRef,
+    str_dict_len: FuncRef,
+    str_dict_free: FuncRef,
 }
 
 impl RtIds {
@@ -147,6 +203,11 @@ impl RtIds {
             dict_get: module.declare_func_in_func(self.dict_get, func),
             dict_len: module.declare_func_in_func(self.dict_len, func),
             dict_free: module.declare_func_in_func(self.dict_free, func),
+            str_dict_new: module.declare_func_in_func(self.str_dict_new, func),
+            str_dict_set: module.declare_func_in_func(self.str_dict_set, func),
+            str_dict_get: module.declare_func_in_func(self.str_dict_get, func),
+            str_dict_len: module.declare_func_in_func(self.str_dict_len, func),
+            str_dict_free: module.declare_func_in_func(self.str_dict_free, func),
         }
     }
 }
@@ -170,13 +231,14 @@ fn declare_fn(
 }
 
 /// Resolves, verifies via `oxpyc::verify_program`, and JIT-compiles functions in the
-/// Cranelift slice-0/slice-1 subset:
-/// - Functions taking 0..=2 `int`/`i64` parameters and returning `int`/`i64`.
+/// Cranelift slice-0/1/2 subset:
+/// - Functions taking 0..=2 `int`/`i64` parameters and returning `int`/`i64` or `list[int]`.
 /// - `i64` and `bool` literals, locals, `=`, `+=`, `-=`, `*=`, `/=`, `%=`.
-/// - `+`, `-`, `*`, `//` (`oxpy_rt_floor_div_i64`), `%` (`oxpy_rt_mod_i64`), comparisons, `and`/`or`/`not`.
-/// - `if`/`elif`/`else`, `while` loops with `break`/`continue`, conditional expressions, `return`, `pass`.
-/// - Local opaque `list[int]` (`.append`, `[]`, `[] =`, `len`) and `dict[int, int]` (`{}`, `[]`, `[] =`, `[] op=`, `len`),
-///   automatically freed on every function exit.
+/// - `+`, `-`, `*`, `//`, `%`, comparisons, `and`/`or`/`not`.
+/// - `if`/`elif`/`else`, nested `while` loops with `break`/`continue`, conditional expressions, `return`, `pass`.
+/// - Local opaque `list[int]`, `dict[int, int]`, and `dict[str, int]` (string literal keys),
+///   with ownership transfer on returned `list[int]`, free-before-overwrite on reassignment,
+///   and explicit rejection of container aliasing.
 pub fn compile_i64_slice(path: &Path, source: &str) -> Result<CompiledJitModule, String> {
     let _source_kind = SourceKind::from_path(path)?;
     let mut source_map = SourceMap::new();
@@ -212,6 +274,11 @@ pub fn compile_i64_slice(path: &Path, source: &str) -> Result<CompiledJitModule,
     builder.symbol("oxpy_rt_dict_get", oxpy_rt_dict_get as *const u8);
     builder.symbol("oxpy_rt_dict_len", oxpy_rt_dict_len as *const u8);
     builder.symbol("oxpy_rt_dict_free", oxpy_rt_dict_free as *const u8);
+    builder.symbol("oxpy_rt_str_dict_new", oxpy_rt_str_dict_new as *const u8);
+    builder.symbol("oxpy_rt_str_dict_set", oxpy_rt_str_dict_set as *const u8);
+    builder.symbol("oxpy_rt_str_dict_get", oxpy_rt_str_dict_get as *const u8);
+    builder.symbol("oxpy_rt_str_dict_len", oxpy_rt_str_dict_len as *const u8);
+    builder.symbol("oxpy_rt_str_dict_free", oxpy_rt_str_dict_free as *const u8);
 
     let mut module = JITModule::new(builder);
     let ptr_ty = module.target_config().pointer_type();
@@ -229,6 +296,11 @@ pub fn compile_i64_slice(path: &Path, source: &str) -> Result<CompiledJitModule,
         dict_get: declare_fn(&mut module, "oxpy_rt_dict_get", &[ptr_ty, types::I64], Some(types::I64))?,
         dict_len: declare_fn(&mut module, "oxpy_rt_dict_len", &[ptr_ty], Some(types::I64))?,
         dict_free: declare_fn(&mut module, "oxpy_rt_dict_free", &[ptr_ty], None)?,
+        str_dict_new: declare_fn(&mut module, "oxpy_rt_str_dict_new", &[], Some(ptr_ty))?,
+        str_dict_set: declare_fn(&mut module, "oxpy_rt_str_dict_set", &[ptr_ty, ptr_ty, ptr_ty, types::I64], None)?,
+        str_dict_get: declare_fn(&mut module, "oxpy_rt_str_dict_get", &[ptr_ty, ptr_ty, ptr_ty], Some(types::I64))?,
+        str_dict_len: declare_fn(&mut module, "oxpy_rt_str_dict_len", &[ptr_ty], Some(types::I64))?,
+        str_dict_free: declare_fn(&mut module, "oxpy_rt_str_dict_free", &[ptr_ty], None)?,
     };
 
     let mut ctx = module.make_context();
@@ -239,8 +311,9 @@ pub fn compile_i64_slice(path: &Path, source: &str) -> Result<CompiledJitModule,
         let Item::Function(f) = item else {
             return Err("Cranelift slice supports only top-level `def` items".into());
         };
-        let func_id = lower_function(&mut module, &mut ctx, &mut fn_ctx, f, &rt_ids, ptr_ty)?;
-        functions.insert(f.name.clone(), (func_id, f.params.len()));
+        let (func_id, ret_kind) =
+            lower_function(&mut module, &mut ctx, &mut fn_ctx, f, &rt_ids, ptr_ty)?;
+        functions.insert(f.name.clone(), (func_id, f.params.len(), ret_kind));
     }
 
     module
@@ -255,6 +328,7 @@ enum VarKind {
     Int,
     List,
     Dict,
+    StrDict,
 }
 
 fn is_i64_type(ty: &TypeExpr) -> bool {
@@ -265,11 +339,35 @@ fn is_i64_type(ty: &TypeExpr) -> bool {
     )
 }
 
+fn is_str_type(ty: &TypeExpr) -> bool {
+    matches!(
+        ty,
+        TypeExpr::Named { path, args, .. }
+            if args.is_empty() && path.last().is_some_and(|n| n == "str" || n == "String")
+    )
+}
+
+fn is_list_i64_type(ty: &TypeExpr) -> bool {
+    matches!(
+        ty,
+        TypeExpr::Named { path, args, .. }
+            if args.len() == 1
+                && path.last().is_some_and(|n| n == "list" || n == "List")
+                && is_i64_type(&args[0])
+    )
+}
+
 fn container_kind_from_type(ty: &TypeExpr) -> Option<VarKind> {
     match ty {
-        TypeExpr::Named { path, .. } => match path.last()?.as_str() {
+        TypeExpr::Named { path, args, .. } => match path.last()?.as_str() {
             "list" | "List" => Some(VarKind::List),
-            "dict" | "Dict" | "Map" | "HashMap" => Some(VarKind::Dict),
+            "dict" | "Dict" | "Map" | "HashMap" => {
+                if args.first().is_some_and(is_str_type) {
+                    Some(VarKind::StrDict)
+                } else {
+                    Some(VarKind::Dict)
+                }
+            }
             _ => None,
         },
         _ => None,
@@ -283,7 +381,7 @@ fn lower_function(
     f: &FnDef,
     rt_ids: &RtIds,
     ptr_ty: Type,
-) -> Result<FuncId, String> {
+) -> Result<(FuncId, RetKind), String> {
     if f.params.len() > 2 {
         return Err(format!(
             "function '{}' has {} parameters (supports 0..=2)",
@@ -299,18 +397,25 @@ fn lower_function(
             ));
         }
     }
-    if !f.ret_type.as_ref().is_some_and(is_i64_type) {
-        return Err(format!(
-            "function '{}' must declare return type `int` or `i64`",
-            f.name
-        ));
-    }
+    let ret_kind = match &f.ret_type {
+        Some(ty) if is_i64_type(ty) => RetKind::Int,
+        Some(ty) if is_list_i64_type(ty) => RetKind::List,
+        _ => {
+            return Err(format!(
+                "function '{}' must declare return type `int`, `i64`, or `list[int]`",
+                f.name
+            ));
+        }
+    };
 
     let mut sig: Signature = module.make_signature();
     for _ in &f.params {
         sig.params.push(AbiParam::new(types::I64));
     }
-    sig.returns.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(match ret_kind {
+        RetKind::Int => types::I64,
+        RetKind::List => ptr_ty,
+    }));
 
     let func_id = module
         .declare_function(&f.name, Linkage::Export, &sig)
@@ -327,12 +432,13 @@ fn lower_function(
         fb.seal_block(entry);
 
         let mut lowerer = FnLowerer {
+            module,
             fb,
             vars: HashMap::new(),
             var_kinds: HashMap::new(),
-            owned_lists: Vec::new(),
-            owned_dicts: Vec::new(),
+            owned_containers: Vec::new(),
             loop_stack: Vec::new(),
+            ret_kind,
             rt,
             ptr_ty,
         };
@@ -345,70 +451,98 @@ fn lower_function(
 
         let terminated = lowerer.lower_block(&f.body)?;
         if !terminated {
-            lowerer.emit_frees();
-            let zero = lowerer.fb.ins().iconst(types::I64, 0);
+            lowerer.emit_frees_except(None);
+            let zero = lowerer.fb.ins().iconst(
+                match ret_kind {
+                    RetKind::Int => types::I64,
+                    RetKind::List => ptr_ty,
+                },
+                0,
+            );
             lowerer.fb.ins().return_(&[zero]);
         }
-        lowerer.fb.finalize(module.isa().frontend_config());
+        lowerer.fb.finalize(lowerer.module.isa().frontend_config());
     }
 
     module
         .define_function(func_id, ctx)
         .map_err(|e| format!("failed to compile '{}': {e}", f.name))?;
     module.clear_context(ctx);
-    Ok(func_id)
+    Ok((func_id, ret_kind))
 }
 
 struct FnLowerer<'a> {
+    module: &'a mut JITModule,
     fb: FunctionBuilder<'a>,
     vars: HashMap<String, Variable>,
     var_kinds: HashMap<String, VarKind>,
-    owned_lists: Vec<Variable>,
-    owned_dicts: Vec<Variable>,
+    owned_containers: Vec<(Variable, VarKind)>,
     loop_stack: Vec<(Block, Block)>,
+    ret_kind: RetKind,
     rt: RtRefs,
     ptr_ty: Type,
 }
 
 impl<'a> FnLowerer<'a> {
+    fn free_var(&mut self, var: Variable, kind: VarKind) {
+        let ptr = self.fb.use_var(var);
+        match kind {
+            VarKind::List => {
+                self.fb.ins().call(self.rt.list_free, &[ptr]);
+            }
+            VarKind::Dict => {
+                self.fb.ins().call(self.rt.dict_free, &[ptr]);
+            }
+            VarKind::StrDict => {
+                self.fb.ins().call(self.rt.str_dict_free, &[ptr]);
+            }
+            VarKind::Int => {}
+        }
+    }
+
     fn define_var(&mut self, name: &str, ty: Type, kind: VarKind) -> Variable {
         if let Some(&existing) = self.vars.get(name) {
-            // Free the previous live container handle before overwriting it.
-            match self.var_kinds.get(name).copied() {
-                Some(VarKind::List) if kind == VarKind::List => {
-                    let old_ptr = self.fb.use_var(existing);
-                    self.fb.ins().call(self.rt.list_free, &[old_ptr]);
-                }
-                Some(VarKind::Dict) if kind == VarKind::Dict => {
-                    let old_ptr = self.fb.use_var(existing);
-                    self.fb.ins().call(self.rt.dict_free, &[old_ptr]);
-                }
-                _ => {}
+            if let Some(old_kind) = self.var_kinds.get(name).copied()
+                && old_kind != VarKind::Int
+                && old_kind == kind
+            {
+                self.free_var(existing, old_kind);
             }
             return existing;
         }
         let var = self.fb.declare_var(ty);
         self.vars.insert(name.to_string(), var);
         self.var_kinds.insert(name.to_string(), kind);
-        match kind {
-            VarKind::List => self.owned_lists.push(var),
-            VarKind::Dict => self.owned_dicts.push(var),
-            VarKind::Int => {}
+        if kind != VarKind::Int {
+            self.owned_containers.push((var, kind));
         }
         var
     }
 
-    fn emit_frees(&mut self) {
-        let lists = self.owned_lists.clone();
-        for v in lists {
-            let ptr = self.fb.use_var(v);
-            self.fb.ins().call(self.rt.list_free, &[ptr]);
+    fn emit_frees_except(&mut self, skip: Option<Variable>) {
+        let owned = self.owned_containers.clone();
+        for (var, kind) in owned {
+            if skip == Some(var) {
+                continue;
+            }
+            self.free_var(var, kind);
         }
-        let dicts = self.owned_dicts.clone();
-        for v in dicts {
-            let ptr = self.fb.use_var(v);
-            self.fb.ins().call(self.rt.dict_free, &[ptr]);
-        }
+    }
+
+    fn intern_str_key(&mut self, key: &str) -> Result<(Value, Value), String> {
+        let mut data_desc = DataDescription::new();
+        data_desc.define(key.as_bytes().to_vec().into_boxed_slice());
+        let data_id = self
+            .module
+            .declare_anonymous_data(false, false)
+            .map_err(|e| format!("failed to declare string key data: {e}"))?;
+        self.module
+            .define_data(data_id, &data_desc)
+            .map_err(|e| format!("failed to define string key data: {e}"))?;
+        let gv = self.module.declare_data_in_func(data_id, self.fb.func);
+        let ptr = self.fb.ins().symbol_value(self.ptr_ty, gv);
+        let len = self.fb.ins().iconst(self.ptr_ty, key.len() as i64);
+        Ok((ptr, len))
     }
 
     fn lower_block(&mut self, stmts: &[Stmt]) -> Result<bool, String> {
@@ -423,10 +557,29 @@ impl<'a> FnLowerer<'a> {
     fn infer_value_kind(&self, expr: &Expr) -> VarKind {
         match expr {
             Expr::List { .. } => VarKind::List,
-            Expr::Dict { .. } => VarKind::Dict,
+            Expr::Dict { entries, .. } => {
+                if entries.first().is_some_and(|(k, _)| matches!(k, Expr::Str(_, _))) {
+                    VarKind::StrDict
+                } else {
+                    VarKind::Dict
+                }
+            }
             Expr::Ident(n, _) => self.var_kinds.get(n).copied().unwrap_or(VarKind::Int),
             _ => VarKind::Int,
         }
+    }
+
+    fn reject_container_alias(&self, expr: &Expr, target_name: &str) -> Result<(), String> {
+        if let Expr::Ident(src_name, _) = expr
+            && src_name != target_name
+            && let Some(kind) = self.var_kinds.get(src_name).copied()
+            && kind != VarKind::Int
+        {
+            return Err(format!(
+                "aliasing container '{src_name}' into '{target_name}' is rejected in slice-2 to prevent double-free"
+            ));
+        }
+        Ok(())
     }
 
     fn apply_assign_op(&mut self, op: AssignOp, cur: Value, rhs: Value) -> Result<Value, String> {
@@ -451,11 +604,12 @@ impl<'a> FnLowerer<'a> {
         match stmt {
             Stmt::Pass(_) => Ok(false),
             Stmt::Let { name, ty, value, .. } => {
+                self.reject_container_alias(value, name)?;
                 let kind = ty
                     .as_ref()
                     .and_then(container_kind_from_type)
                     .unwrap_or_else(|| self.infer_value_kind(value));
-                let val = self.lower_expr(value)?;
+                let val = self.lower_expr_with_hint(value, kind)?;
                 let cl_ty = if kind == VarKind::Int {
                     types::I64
                 } else {
@@ -469,8 +623,13 @@ impl<'a> FnLowerer<'a> {
                 target, op, value, ..
             } => match target {
                 Expr::Ident(name, _) => {
-                    let kind = self.infer_value_kind(value);
-                    let rhs = self.lower_expr(value)?;
+                    self.reject_container_alias(value, name)?;
+                    let kind = self
+                        .var_kinds
+                        .get(name)
+                        .copied()
+                        .unwrap_or_else(|| self.infer_value_kind(value));
+                    let rhs = self.lower_expr_with_hint(value, kind)?;
                     let new_val = if *op == AssignOp::Assign {
                         rhs
                     } else {
@@ -496,10 +655,10 @@ impl<'a> FnLowerer<'a> {
                         .copied()
                         .ok_or_else(|| format!("undefined container '{name}'"))?;
                     let ptr = self.read_var(name)?;
-                    let idx = self.lower_expr(index)?;
                     let rhs = self.lower_expr(value)?;
                     match kind {
                         VarKind::List => {
+                            let idx = self.lower_expr(index)?;
                             let val = if *op == AssignOp::Assign {
                                 rhs
                             } else {
@@ -510,6 +669,7 @@ impl<'a> FnLowerer<'a> {
                             self.fb.ins().call(self.rt.list_set, &[ptr, idx, val]);
                         }
                         VarKind::Dict => {
+                            let idx = self.lower_expr(index)?;
                             let val = if *op == AssignOp::Assign {
                                 rhs
                             } else {
@@ -518,6 +678,23 @@ impl<'a> FnLowerer<'a> {
                                 self.apply_assign_op(*op, cur, rhs)?
                             };
                             self.fb.ins().call(self.rt.dict_set, &[ptr, idx, val]);
+                        }
+                        VarKind::StrDict => {
+                            let Expr::Str(key, _) = index.as_ref() else {
+                                return Err("dict[str, int] key must be a string literal in slice-2".into());
+                            };
+                            let (kptr, klen) = self.intern_str_key(key)?;
+                            let val = if *op == AssignOp::Assign {
+                                rhs
+                            } else {
+                                let call =
+                                    self.fb.ins().call(self.rt.str_dict_get, &[ptr, kptr, klen]);
+                                let cur = self.fb.inst_results(call)[0];
+                                self.apply_assign_op(*op, cur, rhs)?
+                            };
+                            self.fb
+                                .ins()
+                                .call(self.rt.str_dict_set, &[ptr, kptr, klen, val]);
                         }
                         VarKind::Int => {
                             return Err(format!("cannot subscript scalar int variable '{name}'"));
@@ -548,12 +725,42 @@ impl<'a> FnLowerer<'a> {
                 Ok(false)
             }
             Stmt::Return { value, .. } => {
-                let val = match value {
-                    Some(v) => self.lower_expr(v)?,
-                    None => self.fb.ins().iconst(types::I64, 0),
-                };
-                self.emit_frees();
-                self.fb.ins().return_(&[val]);
+                match self.ret_kind {
+                    RetKind::List => {
+                        let Some(v) = value else {
+                            return Err("list-returning function must return a `list[int]`".into());
+                        };
+                        match v {
+                            Expr::Ident(name, _)
+                                if self.var_kinds.get(name) == Some(&VarKind::List) =>
+                            {
+                                let var = self.vars[name];
+                                let val = self.fb.use_var(var);
+                                // Transfer ownership of `var` to caller; free all other locals.
+                                self.emit_frees_except(Some(var));
+                                self.fb.ins().return_(&[val]);
+                            }
+                            Expr::List { .. } => {
+                                let val = self.lower_expr(v)?;
+                                self.emit_frees_except(None);
+                                self.fb.ins().return_(&[val]);
+                            }
+                            _ => {
+                                return Err(
+                                    "list-returning function must return a `list[int]` variable or literal".into(),
+                                );
+                            }
+                        }
+                    }
+                    RetKind::Int => {
+                        let val = match value {
+                            Some(v) => self.lower_expr(v)?,
+                            None => self.fb.ins().iconst(types::I64, 0),
+                        };
+                        self.emit_frees_except(None);
+                        self.fb.ins().return_(&[val]);
+                    }
+                }
                 Ok(true)
             }
             Stmt::If {
@@ -578,7 +785,7 @@ impl<'a> FnLowerer<'a> {
                 self.fb.ins().jump(header, &[]);
                 Ok(true)
             }
-            _ => Err("unsupported statement in Cranelift slice-1 backend".into()),
+            _ => Err("unsupported statement in Cranelift slice-2 backend".into()),
         }
     }
 
@@ -603,7 +810,6 @@ impl<'a> FnLowerer<'a> {
             self.fb.ins().jump(header, &[]);
         }
 
-        // All back-edges (`continue` and normal loop end) and exits (`break` and false edge) exist now.
         self.fb.seal_block(header);
         self.fb.switch_to_block(exit);
         self.fb.seal_block(exit);
@@ -689,6 +895,27 @@ impl<'a> FnLowerer<'a> {
         self.fb.ins().icmp(IntCC::NotEqual, val, zero)
     }
 
+    fn lower_expr_with_hint(&mut self, expr: &Expr, kind: VarKind) -> Result<Value, String> {
+        if kind == VarKind::StrDict
+            && let Expr::Dict { entries, .. } = expr
+        {
+            let call = self.fb.ins().call(self.rt.str_dict_new, &[]);
+            let ptr = self.fb.inst_results(call)[0];
+            for (k, v) in entries {
+                let Expr::Str(key, _) = k else {
+                    return Err("dict[str, int] key must be a string literal in slice-2".into());
+                };
+                let (kptr, klen) = self.intern_str_key(key)?;
+                let vv = self.lower_expr(v)?;
+                self.fb
+                    .ins()
+                    .call(self.rt.str_dict_set, &[ptr, kptr, klen, vv]);
+            }
+            return Ok(ptr);
+        }
+        self.lower_expr(expr)
+    }
+
     fn lower_expr(&mut self, expr: &Expr) -> Result<Value, String> {
         match expr {
             Expr::Int(raw, _) => {
@@ -710,6 +937,9 @@ impl<'a> FnLowerer<'a> {
                 Ok(ptr)
             }
             Expr::Dict { entries, .. } => {
+                if entries.first().is_some_and(|(k, _)| matches!(k, Expr::Str(_, _))) {
+                    return self.lower_expr_with_hint(expr, VarKind::StrDict);
+                }
                 let call = self.fb.ins().call(self.rt.dict_new, &[]);
                 let ptr = self.fb.inst_results(call)[0];
                 for (k, v) in entries {
@@ -729,10 +959,22 @@ impl<'a> FnLowerer<'a> {
                     .copied()
                     .ok_or_else(|| format!("undefined container '{name}'"))?;
                 let ptr = self.read_var(name)?;
-                let idx = self.lower_expr(index)?;
                 let call = match kind {
-                    VarKind::List => self.fb.ins().call(self.rt.list_get, &[ptr, idx]),
-                    VarKind::Dict => self.fb.ins().call(self.rt.dict_get, &[ptr, idx]),
+                    VarKind::List => {
+                        let idx = self.lower_expr(index)?;
+                        self.fb.ins().call(self.rt.list_get, &[ptr, idx])
+                    }
+                    VarKind::Dict => {
+                        let idx = self.lower_expr(index)?;
+                        self.fb.ins().call(self.rt.dict_get, &[ptr, idx])
+                    }
+                    VarKind::StrDict => {
+                        let Expr::Str(key, _) = index.as_ref() else {
+                            return Err("dict[str, int] key must be a string literal in slice-2".into());
+                        };
+                        let (kptr, klen) = self.intern_str_key(key)?;
+                        self.fb.ins().call(self.rt.str_dict_get, &[ptr, kptr, klen])
+                    }
                     VarKind::Int => {
                         return Err(format!("cannot subscript scalar int variable '{name}'"));
                     }
@@ -744,7 +986,7 @@ impl<'a> FnLowerer<'a> {
                     && matches!(callee.as_ref(), Expr::Ident(n, _) if n == "len") =>
             {
                 let Expr::Ident(name, _) = &args[0].value else {
-                    return Err("len() argument must be a container identifier in slice-1".into());
+                    return Err("len() argument must be a container identifier in slice-2".into());
                 };
                 let kind = self
                     .var_kinds
@@ -755,6 +997,7 @@ impl<'a> FnLowerer<'a> {
                 let call = match kind {
                     VarKind::List => self.fb.ins().call(self.rt.list_len, &[ptr]),
                     VarKind::Dict => self.fb.ins().call(self.rt.dict_len, &[ptr]),
+                    VarKind::StrDict => self.fb.ins().call(self.rt.str_dict_len, &[ptr]),
                     VarKind::Int => return Err(format!("len() unsupported on scalar int '{name}'")),
                 };
                 Ok(self.fb.inst_results(call)[0])
@@ -829,7 +1072,7 @@ impl<'a> FnLowerer<'a> {
                     BinaryOp::BitXor => self.fb.ins().bxor(l, r),
                     BinaryOp::Shl => self.fb.ins().ishl(l, r),
                     BinaryOp::Shr => self.fb.ins().sshr(l, r),
-                    BinaryOp::Pow => return Err("`**` is unsupported in Cranelift slice-1".into()),
+                    BinaryOp::Pow => return Err("`**` is unsupported in Cranelift slice-2".into()),
                 };
                 Ok(val)
             }
@@ -845,7 +1088,7 @@ impl<'a> FnLowerer<'a> {
                 let ev = self.lower_expr(else_expr)?;
                 Ok(self.fb.ins().select(cb, tv, ev))
             }
-            _ => Err("unsupported expression in Cranelift slice-1 backend".into()),
+            _ => Err("unsupported expression in Cranelift slice-2 backend".into()),
         }
     }
 }
