@@ -143,3 +143,59 @@ def bad(n: int) -> int:
     .expect("container aliasing should be rejected");
     assert!(err.contains("aliasing") && err.contains("double-free"), "got:\n{err}");
 }
+
+#[test]
+fn cranelift_rejects_math_shim_and_float_inputs_loudly() {
+    let cases = [
+        (
+            "import_math_floor.py",
+            "import math\n\ndef f(x: int) -> int:\n    return math.floor(x)\n",
+            "top-level `def`",
+        ),
+        (
+            "from_math_sqrt.py",
+            "from math import sqrt\n\ndef f(x: int) -> int:\n    return int(sqrt(x))\n",
+            "top-level `def`",
+        ),
+        (
+            "from_math_ceil_trunc_fabs.py",
+            "from math import ceil, trunc, fabs\n\ndef f(x: int) -> int:\n    return ceil(x) + trunc(x) + int(fabs(x))\n",
+            "top-level `def`",
+        ),
+        (
+            "float_param.py",
+            "def f(x: float) -> int:\n    return 0\n",
+            "must be typed `int` or `i64`",
+        ),
+        (
+            "float_return.py",
+            "def f(x: int) -> float:\n    return 1.5\n",
+            "must declare return type",
+        ),
+        (
+            "float_literal.py",
+            "def f(x: int) -> int:\n    y: int = 1.5\n    return y + x\n",
+            "unsupported expression",
+        ),
+        (
+            "math_method_no_import.py",
+            "def f(x: int) -> int:\n    return math.floor(x)\n",
+            "unsupported expression",
+        ),
+        (
+            "min_max_call.py",
+            "def f(x: int) -> int:\n    return min(x, 0)\n",
+            "unsupported expression",
+        ),
+    ];
+
+    for (file, src, expected) in cases {
+        let err = compile_i64_slice(Path::new(file), src)
+            .err()
+            .unwrap_or_else(|| panic!("{file}: expected loud rejection"));
+        assert!(
+            err.contains(expected),
+            "{file}: expected error containing '{expected}', got:\n{err}"
+        );
+    }
+}
