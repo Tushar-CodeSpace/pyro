@@ -338,11 +338,38 @@ pub fn resolve_module(module: &mut IrModule, diagnostics: &mut Vec<Diagnostic>) 
     module.inferred_mut_bindings = inferred_mut;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntWidth {
+    I64,
+    Usize,
+}
+
+impl IntWidth {
+    fn label(self) -> &'static str {
+        match self {
+            IntWidth::I64 => "int (i64)",
+            IntWidth::Usize => "usize",
+        }
+    }
+}
+
+fn int_width_from_type(ty: &TypeExpr) -> Option<IntWidth> {
+    match ty {
+        TypeExpr::Named { path, args, .. } if args.is_empty() => match path.last()?.as_str() {
+            "int" | "i64" => Some(IntWidth::I64),
+            "usize" => Some(IntWidth::Usize),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct BindingInfo {
     key: BindingKey,
     explicit_let: bool,
     explicit_mut: bool,
+    int_width: Option<IntWidth>,
 }
 
 struct FnResolver<'a> {
@@ -351,6 +378,7 @@ struct FnResolver<'a> {
     diagnostics: &'a mut Vec<Diagnostic>,
     scopes: Vec<HashMap<String, BindingInfo>>,
     loop_depth: usize,
+    current_ret_width: Option<IntWidth>,
 }
 
 impl<'a> FnResolver<'a> {
@@ -365,7 +393,52 @@ impl<'a> FnResolver<'a> {
             diagnostics,
             scopes: Vec::new(),
             loop_depth: 0,
+            current_ret_width: None,
         }
+    }
+
+    fn is_py(&self) -> bool {
+        self.module.source_kind == crate::cache::SourceKind::Py
+    }
+
+    fn classify_int_width(&self, expr: &Expr) -> Option<IntWidth> {
+        match expr {
+            Expr::Int(_, _) => Some(IntWidth::I64),
+            Expr::Ident(name, _) => self.lookup(name).and_then(|b| b.int_width),
+            Expr::Call { callee, args, .. } if args.len() == 1 => match callee.as_ref() {
+                Expr::Ident(name, _) if name == "len" => {
+                    if self.is_py() {
+                        Some(IntWidth::I64)
+                    } else {
+                        Some(IntWidth::Usize)
+                    }
+                }
+                Expr::Ident(name, _) if name == "int" => Some(IntWidth::I64),
+                _ => None,
+            },
+            Expr::MethodCall { method, args, .. } if method == "len" && args.is_empty() => {
+                Some(IntWidth::Usize)
+            }
+            Expr::Cast { ty, .. } => int_width_from_type(ty),
+            _ => None,
+        }
+    }
+
+    fn emit_width_mismatch(&mut self, expected: IntWidth, found: IntWidth, span: Span, ctx: &str) {
+        self.diagnostics.push(
+            Diagnostic::error(
+                "RES013",
+                format!(
+                    "mismatched integer width in '.py' mode ({ctx}): expected {}, found {}",
+                    expected.label(),
+                    found.label()
+                ),
+                span,
+            )
+            .with_help(
+                "in '.py' mode, `len(x)` returns `int` (`i64`) while `.len()` returns `usize`; use `len(x)` or cast explicitly",
+            ),
+        );
     }
 
     fn push_scope(&mut self) {
@@ -377,6 +450,7 @@ impl<'a> FnResolver<'a> {
     }
 
     fn bind_param(&mut self, param: &Param) {
+        let int_width = param.ty.as_ref().and_then(int_width_from_type);
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(
                 param.name.clone(),
@@ -384,6 +458,7 @@ impl<'a> FnResolver<'a> {
                     key: BindingKey::from_span(param.span),
                     explicit_let: false,
                     explicit_mut: matches!(param.self_kind, Some(SelfKind::MutValue)),
+                    int_width,
                 },
             );
         }
@@ -408,9 +483,11 @@ impl<'a> FnResolver<'a> {
     }
 
     fn resolve_fn(&mut self, f: &FnDef) {
+        let prev_ret = self.current_ret_width;
+        self.current_ret_width = f.ret_type.as_ref().and_then(int_width_from_type);
         self.push_scope();
         for p in &f.params {
-            if self.module.source_kind == crate::cache::SourceKind::Py
+            if self.is_py()
                 && p.self_kind.is_none()
                 && p.ty.is_none()
                 && p.name != "self"
@@ -431,6 +508,7 @@ impl<'a> FnResolver<'a> {
         }
         self.resolve_block(&f.body);
         self.pop_scope();
+        self.current_ret_width = prev_ret;
     }
 
     fn resolve_block(&mut self, stmts: &[Stmt]) {
@@ -443,13 +521,21 @@ impl<'a> FnResolver<'a> {
         match stmt {
             Stmt::Let {
                 name,
+                ty,
                 explicit_let,
                 explicit_mut,
                 value,
                 span,
-                ..
             } => {
                 self.resolve_expr(value);
+                let declared_width = ty.as_ref().and_then(int_width_from_type);
+                let val_width = self.classify_int_width(value);
+                if self.is_py()
+                    && let (Some(exp), Some(got)) = (declared_width, val_width)
+                    && exp != got
+                {
+                    self.emit_width_mismatch(exp, got, *span, "annotation");
+                }
                 if let Some(scope) = self.scopes.last_mut() {
                     scope.insert(
                         name.clone(),
@@ -457,6 +543,7 @@ impl<'a> FnResolver<'a> {
                             key: BindingKey::from_span(*span),
                             explicit_let: *explicit_let,
                             explicit_mut: *explicit_mut,
+                            int_width: declared_width.or(val_width),
                         },
                     );
                 }
@@ -468,9 +555,17 @@ impl<'a> FnResolver<'a> {
                 span,
             } => {
                 self.resolve_expr(value);
+                let val_width = self.classify_int_width(value);
                 match target {
                     Expr::Ident(name, _) => {
-                        if let Some(_existing) = self.lookup(name) {
+                        if let Some(existing) = self.lookup(name) {
+                            let target_width = existing.int_width;
+                            if self.is_py()
+                                && let (Some(exp), Some(got)) = (target_width, val_width)
+                                && exp != got
+                            {
+                                self.emit_width_mismatch(exp, got, *span, "assignment");
+                            }
                             self.mark_mutated(name);
                         } else if *op == AssignOp::Assign {
                             // First implicit assignment in Python style creates a new binding.
@@ -481,6 +576,7 @@ impl<'a> FnResolver<'a> {
                                         key: BindingKey::from_span(*span),
                                         explicit_let: false,
                                         explicit_mut: false,
+                                        int_width: val_width,
                                     },
                                 );
                             }
@@ -521,9 +617,16 @@ impl<'a> FnResolver<'a> {
             Stmt::Expr { expr, .. } => {
                 self.resolve_expr(expr);
             }
-            Stmt::Return { value, .. } => {
+            Stmt::Return { value, span } => {
                 if let Some(v) = value {
                     self.resolve_expr(v);
+                    if self.is_py()
+                        && let (Some(exp), Some(got)) =
+                            (self.current_ret_width, self.classify_int_width(v))
+                        && exp != got
+                    {
+                        self.emit_width_mismatch(exp, got, *span, "return");
+                    }
                 }
             }
             Stmt::If {
@@ -611,6 +714,7 @@ impl<'a> FnResolver<'a> {
                             key: BindingKey::from_span(*span),
                             explicit_let: false,
                             explicit_mut: false,
+                            int_width: None,
                         },
                     );
                 }
@@ -631,6 +735,7 @@ impl<'a> FnResolver<'a> {
                                 key: BindingKey::from_span(pattern.span()),
                                 explicit_let: false,
                                 explicit_mut: false,
+                                int_width: None,
                             },
                         );
                     }
@@ -689,9 +794,36 @@ impl<'a> FnResolver<'a> {
             Expr::Unary { expr: inner, .. } | Expr::Try { expr: inner, .. } | Expr::Cast { expr: inner, .. } => {
                 self.resolve_expr(inner);
             }
-            Expr::Binary { left, right, .. } => {
+            Expr::Binary {
+                left,
+                op,
+                right,
+                span,
+            } => {
                 self.resolve_expr(left);
                 self.resolve_expr(right);
+                if self.is_py()
+                    && matches!(
+                        op,
+                        BinaryOp::Add
+                            | BinaryOp::Sub
+                            | BinaryOp::Mul
+                            | BinaryOp::Div
+                            | BinaryOp::Mod
+                            | BinaryOp::FloorDiv
+                            | BinaryOp::Eq
+                            | BinaryOp::NotEq
+                            | BinaryOp::Lt
+                            | BinaryOp::LtEq
+                            | BinaryOp::Gt
+                            | BinaryOp::GtEq
+                    )
+                    && let (Some(lw), Some(rw)) =
+                        (self.classify_int_width(left), self.classify_int_width(right))
+                    && lw != rw
+                {
+                    self.emit_width_mismatch(lw, rw, *span, "binary operator");
+                }
             }
             Expr::Field { object, .. } => {
                 self.resolve_expr(object);

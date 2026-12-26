@@ -956,3 +956,53 @@ fn py_dynamic_build_fails_without_partial_binary() {
         let _ = fs::remove_dir_all(dir);
     }
 }
+
+#[test]
+fn py_rejects_usize_i64_mismatch_before_rustc() {
+    let cases = [
+        (
+            "py_usize_ann.py",
+            "def main():\n    nums: list[int] = [1, 2]\n    n: int = nums.len()\n    print(n)\n",
+            ":3:5",
+        ),
+        (
+            "py_usize_bin.py",
+            "def main():\n    nums: list[int] = [1, 2]\n    total: int = 1 + nums.len()\n    print(total)\n",
+            ":3:18",
+        ),
+        (
+            "py_usize_ret.py",
+            "def count(nums: list[int]) -> int:\n    return nums.len()\n\ndef main():\n    print(count([1]))\n",
+            ":2:5",
+        ),
+        (
+            "py_len_to_usize.py",
+            "def main():\n    nums: list[int] = [1, 2]\n    n: usize = len(nums)\n    print(n)\n",
+            ":3:5",
+        ),
+    ];
+
+    for (name, src, span) in cases {
+        let file = temp_oxp_file(name, src);
+        let dir = file.parent().unwrap();
+        let out_bin = dir.join("no_bin");
+        let out = run_oxpy(&[
+            "build",
+            file.to_str().unwrap(),
+            "-o",
+            out_bin.to_str().unwrap(),
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}: expected RES013 failure");
+        assert!(
+            stderr.contains("RES013") && stderr.contains(span),
+            "{name}: expected RES013 at {span}, got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("E0308"),
+            "{name}: expected RES013 before rustc E0308, got:\n{stderr}"
+        );
+        assert!(!out_bin.exists(), "{name}: partial binary should not exist");
+        let _ = fs::remove_dir_all(dir);
+    }
+}
