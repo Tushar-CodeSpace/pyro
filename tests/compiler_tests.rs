@@ -61,9 +61,9 @@ fn rejects_all_forbidden_dynamic_builtins() {
 #[test]
 fn runs_hello_frame_and_traits_examples() {
     for rel in [
-        "examples/hello.oxp",
-        "examples/frame.oxp",
-        "examples/traits.oxp",
+        "examples/legacy/hello.oxp",
+        "examples/legacy/frame.oxp",
+        "examples/legacy/traits.oxp",
     ] {
         let out = run_oxpy(&["run", rel]);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -246,7 +246,7 @@ def main():
 
 #[test]
 fn fmt_check_passes_on_examples_and_stdlib() {
-    let out = run_oxpy(&["fmt", "--check", "examples", "stdlib-oxp"]);
+    let out = run_oxpy(&["fmt", "--check", "examples/legacy", "stdlib-oxp"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "fmt --check failed:\n{stderr}");
 }

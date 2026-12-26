@@ -1,0 +1,66 @@
+# Language Guide (`.py` Static Subset)
+
+`.py` is the only user-facing source extension in Oxpy. This guide describes what compiles in strict native mode, how key semantics match Python 3, and where Oxpy intentionally diverges.
+
+## Entrypoints
+
+Two top-level entrypoint styles are accepted:
+
+- Direct `def main():`
+- Standard Python guard `if __name__ == "__main__":` containing only `main()` or `pass` (blank lines are allowed)
+
+Any other top-level `if` statement or imperative guard body fails with `PAR010`.
+
+## Type Hints
+
+- Every non-`self` function parameter must carry a static type annotation (`RES012`).
+- Built-in scalar types: `int` (`i64`), `float` (`f64`), `bool`, `str`, `None`.
+- Container annotations: `list[T]`, `dict[K, V]`, `set[T]` (capitalized aliases `List`, `Dict`, `Map`, `Set` are also recognized).
+- Local bindings are inferred as mutable when reassigned or mutated via subscripting, while explicit immutable bindings remain protected.
+
+## Control Flow and Expressions
+
+- `if` / `elif` / `else`
+- `for` loops, `while` loops, `break`, `continue`, `pass`, `return`
+- `match` / `case` (must be exhaustive)
+- Conditional expressions (`a if cond else b`)
+- Basic f-strings (`f"value={x}"`, including integer-keyed dict subscripts such as `f"{counts[0]}"`)
+- Python floor division (`//`) and modulo (`%`) follow Python sign rules across all four sign quadrants in `.py` mode.
+
+## Containers and `len()`
+
+- **Lists (`list[T]`):** indexing `nums[i]` lowers to `Vec` indexing (`usize`).
+- **Dicts (`dict[K, V]`):** literals (`{0: 10, 1: 20}` or `{}`), subscript read (`d[k]`), subscript write (`d[k] = v`), and compound subscript update (`d[k] += v`) lower to `HashMap` operations when the target is tracked as a dict.
+- **`len(x)` width rule:** In `.py` mode, `len(x)` returns `int` (`i64`), so `len(nums) + 1`, `i < len(counts)`, and `n: int = len(nums)` work without casts. Calling the Rust method `.len()` directly returns `usize`. Mixing `i64` and `usize` in annotations, assignments, binary operators, comparisons, or `return` statements triggers `RES013` before `rustc` runs.
+
+## Imports and Packages
+
+Supported import forms:
+
+- Local modules: `import helper`, `from helper import fn_name`
+- Packages (`__init__.py`): `import pkg`, `from pkg import fn_name`
+- Nested modules: `from pkg.sub import fn_name`
+- Relative imports: `from . import helper`, `from .pkg import fn_name`, `from ..shared import fn_name`
+
+Circular imports across modules or packages fail with `RES010`.
+
+## Forbidden Dynamic Features
+
+Oxpy guarantees static typing and zero runtime `eval`/reflection. The following are hard errors before codegen:
+
+- `RES001`: `eval`, `exec`, `getattr`, `setattr`, `delattr`, `globals`, `locals` (including inside `const` and f-strings).
+- `RES011`: calls to `__import__`, `vars`, `dir`, `compile`, `breakpoint`, and monkey-patching attribute assignments on imported modules or declared types.
+- `RES012`: untyped non-`self` parameters in `.py` mode.
+
+Use `rpy` or `python3` for scripts requiring dynamic features.
+
+## Known Divergences from CPython and `rpy`
+
+| Area | Oxpy Behavior | Workaround / Alternative |
+| :--- | :--- | :--- |
+| `class` declarations | Rejected at parse time (`PAR004`) | Model data with typed functions/dicts in `.py`, or run with `rpy`/`python3` |
+| `is not None` | Rejected at parse time (`PAR001`) | Use explicit comparisons supported by the parser or run with `rpy`/`python3` |
+| Missing dict key | `d[k]` and `d[k] += v` panic with a Rust error message (no catchable `KeyError`) | Ensure keys are inserted before lookup/update |
+| Move semantics in `for` | `for x in nums:` consumes `nums`, so reading `len(nums)` afterward triggers `E0382` | Capture `n: int = len(nums)` before the loop |
+| CPython C-API extensions | Unsupported | Run with `python3` |
+| Standalone `rpy` v0.1.0 | Executes dynamic Python 3 bytecode and exceptions, but does not parse parameter type hints or `match`/`case` | Choose `oxpyc` for typed static binaries and `rpy`/`python3` for dynamic scripts |
