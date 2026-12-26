@@ -2,7 +2,7 @@
 name = "oxpyc"
 version = "0.1.0"
 edition = "2024"
-description = "Stage-1 Oxpy (.oxp) compiler with zero external dependencies"
+description = "Stage-1 Oxpy (.py) static native compiler with zero external dependencies"
 
 [[bin]]
 name = "oxpy"

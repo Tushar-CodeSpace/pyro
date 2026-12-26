@@ -2,7 +2,8 @@
 name = "oxpy"
 version = "0.1.0"
 edition = "2024"
-extension = "oxp"
+extension = "py"
+# Internal legacy compatibility fixture directory (non-user-facing).
 stdlib_path = "stdlib-oxp"
 
 [compiler]
