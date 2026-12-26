@@ -113,6 +113,8 @@ def main() -> int:
         ("startup", BENCH_DIR / "startup.oxp", BENCH_DIR / "startup.py"),
         ("fib_200k", BENCH_DIR / "fib.oxp", BENCH_DIR / "fib.py"),
         ("dict_ops", BENCH_DIR / "dict_ops.oxp", BENCH_DIR / "dict_ops.py"),
+        ("frame_parse", BENCH_DIR / "frame_parse.oxp", BENCH_DIR / "frame_parse.py"),
+        ("workers", BENCH_DIR / "workers.oxp", BENCH_DIR / "workers.py"),
     ]
 
     report: dict[str, object] = {

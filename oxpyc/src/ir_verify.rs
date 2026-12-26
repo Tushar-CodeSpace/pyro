@@ -5,8 +5,12 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{Expr, FStrPart, FnDef, Item, Param, Stmt};
 use crate::ir::{BindingKey, IrModule, IrProgram};
-use crate::resolver::{FORBIDDEN_BUILTINS, find_forbidden_in_raw_expr};
+use crate::resolver::{FORBIDDEN_BUILTINS, FORBIDDEN_PY_DYNAMIC, find_forbidden_in_raw_expr};
 use crate::span::{Diagnostic, Span};
+
+/// Version of the shared Stage-1 / Stage-2 structural verifier contract.
+/// Bump whenever `VER001`-`VER006` rules change so cached artifacts invalidate.
+pub const VERIFIER_CONTRACT_VERSION: u32 = 1;
 
 /// Validates structural invariants across the root module and all imported modules.
 pub fn verify_program(ir: &IrProgram) -> Result<(), Vec<Diagnostic>> {
@@ -305,6 +309,15 @@ fn verify_expr(expr: &Expr, diagnostics: &mut Vec<Diagnostic>) {
             ));
         }
         Expr::Call { callee, args, .. } => {
+            if let Expr::Ident(name, span) = callee.as_ref()
+                && FORBIDDEN_PY_DYNAMIC.contains(&name.as_str())
+            {
+                diagnostics.push(Diagnostic::error(
+                    "VER004",
+                    format!("forbidden dynamic Python helper '{name}' survived resolution"),
+                    *span,
+                ));
+            }
             verify_expr(callee, diagnostics);
             for arg in args {
                 verify_expr(&arg.value, diagnostics);
@@ -491,6 +504,14 @@ mod tests {
                     expr: Expr::Ident("eval".into(), sp),
                     span: sp,
                 },
+                Stmt::Expr {
+                    expr: Expr::Call {
+                        callee: Box::new(Expr::Ident("__import__".into(), sp)),
+                        args: Vec::new(),
+                        span: sp,
+                    },
+                    span: sp,
+                },
                 Stmt::Break(sp),
             ],
             span: sp,
@@ -512,6 +533,6 @@ mod tests {
             .iter()
             .filter(|d| d.code.as_deref() == Some("VER004"))
             .count();
-        assert_eq!(ver4, 2);
+        assert_eq!(ver4, 3);
     }
 }

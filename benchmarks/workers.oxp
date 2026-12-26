@@ -1,0 +1,42 @@
+enum Task:
+    Compute(int)
+    Double(int)
+    Negate(int)
+
+
+trait Worker:
+    def run(self, task: Task) -> int
+
+
+struct PoolWorker:
+    bias: int
+
+
+impl Worker for PoolWorker:
+    def run(self, task: Task) -> int:
+        match task:
+            case Task.Compute(x):
+                return (x * 3 + self.bias) % 997
+            case Task.Double(x):
+                return (x * 2 + self.bias) % 997
+            case Task.Negate(x):
+                return ((1000 - x) + self.bias) % 997
+
+
+def make_task(i: int) -> Task:
+    let k = i % 3
+    if k == 0:
+        return Task.Compute(i % 500)
+    elif k == 1:
+        return Task.Double(i % 500)
+    else:
+        return Task.Negate(i % 500)
+
+
+def main():
+    w = PoolWorker { bias: 7 }
+    total = 0
+    for i in range(0, 100000):
+        task = make_task(i)
+        total += w.run(task)
+    print(total)

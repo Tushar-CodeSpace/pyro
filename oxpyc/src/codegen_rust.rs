@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use crate::ast::*;
+use crate::cache::SourceKind;
 use crate::ir::{BindingKey, IrModule, IrProgram};
 use crate::span::{CodegenLineMap, Span};
 
@@ -49,6 +50,7 @@ struct Emitter {
     line_num: usize,
     indent: usize,
     line_map: CodegenLineMap,
+    dict_vars: HashSet<String>,
 }
 
 impl Emitter {
@@ -58,6 +60,15 @@ impl Emitter {
             line_num: 1,
             indent: 0,
             line_map: CodegenLineMap::new(),
+            dict_vars: HashSet::new(),
+        }
+    }
+
+    fn is_dict_expr(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Ident(name, _) => self.dict_vars.contains(name),
+            Expr::Dict { .. } => true,
+            _ => false,
         }
     }
 
@@ -217,18 +228,25 @@ impl Emitter {
                 self.line(&format!("fn {}{mtp}({params}){ret} {{", m.name), m.span);
                 self.indent += 1;
                 let mut locals = HashSet::new();
+                let saved_dicts = self.dict_vars.clone();
+                self.dict_vars.clear();
                 for p in &m.params {
                     locals.insert(p.name.clone());
+                    if p.ty.as_ref().is_some_and(is_dict_type) {
+                        self.dict_vars.insert(p.name.clone());
+                    }
                 }
                 let dummy_mod = IrModule {
                     name: String::new(),
                     path: std::path::PathBuf::new(),
                     file_id: 0,
+                    source_kind: SourceKind::Oxp,
                     items: Vec::new(),
                     symbols: crate::ir::SymbolTable::default(),
                     inferred_mut_bindings: HashSet::new(),
                 };
                 self.emit_block(body, &dummy_mod, &mut locals, false);
+                self.dict_vars = saved_dicts;
                 self.indent -= 1;
                 self.line("}", m.span);
             } else {
@@ -303,10 +321,16 @@ impl Emitter {
 
         self.line(&format!("{vis}fn {}{tp}({params}){ret} {{", f.name), f.span);
         self.indent += 1;
+        let saved_dicts = self.dict_vars.clone();
+        self.dict_vars.clear();
         for p in &f.params {
             locals.insert(p.name.clone());
+            if p.ty.as_ref().is_some_and(is_dict_type) {
+                self.dict_vars.insert(p.name.clone());
+            }
         }
         self.emit_block(&f.body, module, locals, false);
+        self.dict_vars = saved_dicts;
         self.indent -= 1;
         self.line("}", f.span);
         self.line("", f.span);
@@ -324,8 +348,11 @@ impl Emitter {
             f.span,
         );
         self.indent += 1;
+        let saved_dicts = self.dict_vars.clone();
+        self.dict_vars.clear();
         let mut locals = HashSet::new();
         self.emit_block(&f.body, module, &mut locals, false);
+        self.dict_vars = saved_dicts;
         self.indent -= 1;
         self.line("}", f.span);
         self.line("", f.span);
@@ -385,6 +412,11 @@ impl Emitter {
                 let coerced = maybe_coerce_string_lit(value, ty.as_ref(), val_str);
                 self.line(&format!("let {mut_kw}{name}{ty_ann} = {coerced};"), *span);
                 locals.insert(name.clone());
+                if ty.as_ref().is_some_and(is_dict_type) || is_dict_value_expr(value) {
+                    self.dict_vars.insert(name.clone());
+                } else {
+                    self.dict_vars.remove(name);
+                }
             }
             Stmt::Assign {
                 target,
@@ -402,18 +434,45 @@ impl Emitter {
                     let val_str = self.fmt_expr(value, module);
                     self.line(&format!("let {mut_kw}{name} = {val_str};"), *span);
                     locals.insert(name.clone());
+                    if is_dict_value_expr(value) {
+                        self.dict_vars.insert(name.clone());
+                    } else {
+                        self.dict_vars.remove(name);
+                    }
+                    return;
+                }
+                if let Expr::Ident(name, _) = target
+                    && *op == AssignOp::Assign
+                {
+                    if is_dict_value_expr(value) {
+                        self.dict_vars.insert(name.clone());
+                    } else {
+                        self.dict_vars.remove(name);
+                    }
+                }
+                if let Expr::Index { object, index, .. } = target
+                    && self.is_dict_expr(object)
+                {
+                    let obj = self.fmt_expr(object, module);
+                    let idx = self.fmt_expr(index, module);
+                    let rhs = self.fmt_expr(value, module);
+                    if *op == AssignOp::Assign {
+                        self.line(&format!("{obj}.insert({idx}, {rhs});"), *span);
+                    } else {
+                        let key_ref = format_dict_key_ref(index, &idx);
+                        let op_str = assign_op_str(*op);
+                        self.line(
+                            &format!(
+                                "*{obj}.get_mut({key_ref}).expect(\"KeyError: key not found in dict\") {op_str} {rhs};"
+                            ),
+                            *span,
+                        );
+                    }
                     return;
                 }
                 let lhs = self.fmt_expr(target, module);
                 let rhs = self.fmt_expr(value, module);
-                let op_str = match op {
-                    AssignOp::Assign => "=",
-                    AssignOp::AddAssign => "+=",
-                    AssignOp::SubAssign => "-=",
-                    AssignOp::MulAssign => "*=",
-                    AssignOp::DivAssign => "/=",
-                    AssignOp::ModAssign => "%=",
-                };
+                let op_str = assign_op_str(*op);
                 self.line(&format!("{lhs} {op_str} {rhs};"), *span);
             }
             Stmt::Expr { expr, span } => {
@@ -442,14 +501,18 @@ impl Emitter {
                     }
                     self.indent += 1;
                     let mut branch_locals = locals.clone();
+                    let saved_dicts = self.dict_vars.clone();
                     self.emit_block(body, module, &mut branch_locals, false);
+                    self.dict_vars = saved_dicts;
                     self.indent -= 1;
                 }
                 if let Some(eb) = else_body {
                     self.line("} else {", *span);
                     self.indent += 1;
                     let mut else_locals = locals.clone();
+                    let saved_dicts = self.dict_vars.clone();
                     self.emit_block(eb, module, &mut else_locals, false);
+                    self.dict_vars = saved_dicts;
                     self.indent -= 1;
                 }
                 self.line("}", *span);
@@ -465,8 +528,10 @@ impl Emitter {
                 self.line(&format!("for {pat} in {iter_str} {{"), *span);
                 self.indent += 1;
                 let mut loop_locals = locals.clone();
+                let saved_dicts = self.dict_vars.clone();
                 collect_pattern_names(pattern, &mut loop_locals);
                 self.emit_block(body, module, &mut loop_locals, false);
+                self.dict_vars = saved_dicts;
                 self.indent -= 1;
                 self.line("}", *span);
             }
@@ -475,7 +540,9 @@ impl Emitter {
                 self.line(&format!("while {cond_str} {{"), *span);
                 self.indent += 1;
                 let mut loop_locals = locals.clone();
+                let saved_dicts = self.dict_vars.clone();
                 self.emit_block(body, module, &mut loop_locals, false);
+                self.dict_vars = saved_dicts;
                 self.indent -= 1;
                 self.line("}", *span);
             }
@@ -497,8 +564,10 @@ impl Emitter {
                     self.line(&format!("{pat}{guard} => {{"), arm.span);
                     self.indent += 1;
                     let mut arm_locals = locals.clone();
+                    let saved_dicts = self.dict_vars.clone();
                     collect_pattern_names(&arm.pattern, &mut arm_locals);
                     self.emit_block(&arm.body, module, &mut arm_locals, false);
+                    self.dict_vars = saved_dicts;
                     self.indent -= 1;
                     self.line("}", arm.span);
                 }
@@ -615,7 +684,7 @@ impl Emitter {
             Expr::Int(v, _) => v.clone(),
             Expr::Float(v, _) => v.clone(),
             Expr::Str(s, _) => format!("\"{}\"", escape_rust_string(s)),
-            Expr::FStr(parts, _) => fmt_fstring_expr(parts, module),
+            Expr::FStr(parts, _) => fmt_fstring_expr(parts, module, self),
             Expr::Bool(b, _) => {
                 if *b {
                     "true".to_string()
@@ -716,11 +785,14 @@ impl Emitter {
                 format!("{}.{field}", self.fmt_expr(object, module))
             }
             Expr::Index { object, index, .. } => {
-                format!(
-                    "{}[({}) as usize]",
-                    self.fmt_expr(object, module),
-                    self.fmt_expr(index, module)
-                )
+                let obj = self.fmt_expr(object, module);
+                let idx = self.fmt_expr(index, module);
+                if self.is_dict_expr(object) {
+                    let key_ref = format_dict_key_ref(index, &idx);
+                    format!("{obj}[{key_ref}]")
+                } else {
+                    format!("{obj}[({idx}) as usize]")
+                }
             }
             Expr::Try { expr: inner, .. } => format!("{}?", self.fmt_expr(inner, module)),
             Expr::Ref {
@@ -813,10 +885,14 @@ impl Emitter {
     fn fmt_call(&self, callee: &Expr, args: &[CallArg], module: &IrModule) -> String {
         if let Expr::Ident(name, _) = callee {
             match name.as_str() {
-                "print" | "println" => return fmt_print_macro("println!", args, module),
-                "eprint" | "eprintln" => return fmt_print_macro("eprintln!", args, module),
+                "print" | "println" => return fmt_print_macro("println!", args, module, self),
+                "eprint" | "eprintln" => return fmt_print_macro("eprintln!", args, module, self),
                 "len" if args.len() == 1 => {
-                    return format!("{}.len()", self.fmt_expr(&args[0].value, module));
+                    let inner = self.fmt_expr(&args[0].value, module);
+                    if module.source_kind == SourceKind::Py {
+                        return format!("({inner}.len() as i64)");
+                    }
+                    return format!("{inner}.len()");
                 }
                 "range" if args.len() == 1 => {
                     return format!("0..{}", self.fmt_expr(&args[0].value, module));
@@ -885,14 +961,63 @@ impl Emitter {
     }
 }
 
-fn fmt_print_macro(macro_name: &str, args: &[CallArg], module: &IrModule) -> String {
+fn assign_op_str(op: AssignOp) -> &'static str {
+    match op {
+        AssignOp::Assign => "=",
+        AssignOp::AddAssign => "+=",
+        AssignOp::SubAssign => "-=",
+        AssignOp::MulAssign => "*=",
+        AssignOp::DivAssign => "/=",
+        AssignOp::ModAssign => "%=",
+    }
+}
+
+fn format_dict_key_ref(index: &Expr, rendered_idx: &str) -> String {
+    if matches!(index, Expr::Str(_, _)) {
+        rendered_idx.to_string()
+    } else {
+        format!("&({rendered_idx})")
+    }
+}
+
+fn is_dict_type(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Named { path, .. } => path
+            .last()
+            .is_some_and(|name| matches!(name.as_str(), "Dict" | "dict" | "Map" | "HashMap")),
+        _ => false,
+    }
+}
+
+fn is_dict_value_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Dict { .. } => true,
+        Expr::MethodCall {
+            receiver, method, ..
+        } => {
+            method == "new"
+                && matches!(
+                    receiver.as_ref(),
+                    Expr::Ident(name, _) if matches!(name.as_str(), "HashMap" | "Dict" | "dict" | "Map")
+                )
+        }
+        _ => false,
+    }
+}
+
+fn fmt_print_macro(
+    macro_name: &str,
+    args: &[CallArg],
+    module: &IrModule,
+    emitter: &Emitter,
+) -> String {
     if args.is_empty() {
         return format!("{macro_name}()");
     }
     if args.len() == 1
         && let Expr::FStr(parts, _) = &args[0].value
     {
-        let (fmt, exprs) = build_format_template(parts, module);
+        let (fmt, exprs) = build_format_template(parts, module, emitter);
         if exprs.is_empty() {
             return format!("{macro_name}(\"{}\")", escape_rust_string(&fmt));
         }
@@ -902,17 +1027,16 @@ fn fmt_print_macro(macro_name: &str, args: &[CallArg], module: &IrModule) -> Str
             exprs.join(", ")
         );
     }
-    let dummy_emitter = Emitter::new();
     let placeholders = vec!["{}"; args.len()].join(" ");
     let rendered: Vec<String> = args
         .iter()
-        .map(|a| dummy_emitter.fmt_expr(&a.value, module))
+        .map(|a| emitter.fmt_expr(&a.value, module))
         .collect();
     format!("{macro_name}(\"{placeholders}\", {})", rendered.join(", "))
 }
 
-fn fmt_fstring_expr(parts: &[FStrPart], module: &IrModule) -> String {
-    let (fmt, exprs) = build_format_template(parts, module);
+fn fmt_fstring_expr(parts: &[FStrPart], module: &IrModule, emitter: &Emitter) -> String {
+    let (fmt, exprs) = build_format_template(parts, module, emitter);
     if exprs.is_empty() {
         format!("String::from(\"{}\")", escape_rust_string(&fmt))
     } else {
@@ -924,10 +1048,13 @@ fn fmt_fstring_expr(parts: &[FStrPart], module: &IrModule) -> String {
     }
 }
 
-fn build_format_template(parts: &[FStrPart], module: &IrModule) -> (String, Vec<String>) {
+fn build_format_template(
+    parts: &[FStrPart],
+    module: &IrModule,
+    emitter: &Emitter,
+) -> (String, Vec<String>) {
     let mut fmt = String::new();
     let mut exprs = Vec::new();
-    let emitter = Emitter::new();
     for part in parts {
         match part {
             FStrPart::Literal(lit) => {
@@ -950,7 +1077,7 @@ fn build_format_template(parts: &[FStrPart], module: &IrModule) -> (String, Vec<
                 } else {
                     fmt.push_str("{}");
                 }
-                let lowered = lower_fstring_embedded_expr(expr, module, &emitter);
+                let lowered = lower_fstring_embedded_expr(expr, module, emitter);
                 exprs.push(lowered);
             }
         }
@@ -979,9 +1106,9 @@ fn map_primitive_type(name: &str) -> String {
         "int" => "i64".to_string(),
         "float" => "f64".to_string(),
         "str" => "String".to_string(),
-        "List" => "Vec".to_string(),
-        "Dict" | "Map" => "std::collections::HashMap".to_string(),
-        "Set" => "std::collections::HashSet".to_string(),
+        "List" | "list" => "Vec".to_string(),
+        "Dict" | "Map" | "dict" => "std::collections::HashMap".to_string(),
+        "Set" | "set" => "std::collections::HashSet".to_string(),
         other => other.to_string(),
     }
 }

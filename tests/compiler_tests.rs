@@ -255,9 +255,12 @@ fn fmt_check_passes_on_examples_and_stdlib() {
 fn emit_rs_and_keep_rs_flags_work() {
     let src = "def main():\n    print(\"hello\")\n";
     let file = temp_oxp_file("flags.oxp", src);
+    let out_bin = file.with_extension("");
     let out = run_oxpy(&[
         "build",
         file.to_str().unwrap(),
+        "-o",
+        out_bin.to_str().unwrap(),
         "--emit-rs",
         "--keep-rs",
         "--debug",
@@ -443,4 +446,563 @@ fn oxpy_cache_invalidates_on_rustflags_change() {
     );
 
     let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn shared_contract_exposes_verifier_and_cache_constants() {
+    assert_eq!(oxpyc::ir_verify::VERIFIER_CONTRACT_VERSION, 1);
+    assert_eq!(oxpyc::cache::CACHE_FORMAT_VERSION, 2);
+    assert!(oxpyc::resolver::FORBIDDEN_BUILTINS.contains(&"eval"));
+    assert!(oxpyc::resolver::FORBIDDEN_BUILTINS.contains(&"locals"));
+
+    let s1 = oxpyc::cache::toolchain_fingerprint_with_backend(
+        oxpyc::cache::BackendKind::RustcStage1,
+        None,
+        None,
+        Some("x86_64-unknown-linux-gnu"),
+        Some("baseline"),
+    );
+    let s2 = oxpyc::cache::toolchain_fingerprint_with_backend(
+        oxpyc::cache::BackendKind::CraneliftStage2,
+        None,
+        None,
+        Some("x86_64-unknown-linux-gnu"),
+        Some("baseline"),
+    );
+    assert_ne!(s1, s2);
+}
+
+#[test]
+fn frame_parse_and_workers_compile_and_run_cleanly() {
+    let fp = run_oxpy(&["run", "benchmarks/frame_parse.oxp"]);
+    assert!(
+        fp.status.success(),
+        "frame_parse failed:\n{}",
+        String::from_utf8_lossy(&fp.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&fp.stdout).trim().is_empty());
+
+    let wk = run_oxpy(&["run", "benchmarks/workers.oxp"]);
+    assert!(
+        wk.status.success(),
+        "workers failed:\n{}",
+        String::from_utf8_lossy(&wk.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&wk.stdout).trim().is_empty());
+}
+
+#[test]
+fn loop_drop_and_closure_trait_enum_lowering() {
+    let src = "\
+enum Op:
+    Add(int)
+    Scale(int)
+
+trait Apply:
+    def apply(self, x: int) -> int
+
+struct Rule:
+    op: Op
+
+impl Apply for Rule:
+    def apply(self, x: int) -> int:
+        match self.op:
+            case Op.Add(n):
+                return x + n
+            case Op.Scale(n):
+                return x * n
+
+def main():
+    let mut acc = 0
+    for i in range(0, 500):
+        let label = f\"item-{i}\"
+        let rule = Rule { op: Op.Add(len(label) as int) }
+        acc += rule.apply(i)
+    let offset = 10
+    let bump = lambda v: v + offset
+    print(bump(acc))
+";
+    let file = temp_oxp_file("closure_trait_enum.oxp", src);
+    let out = run_oxpy(&["run", file.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "expected success, got:\n{stderr}");
+    // Verify exact value: sum(i + len(f"item-{i}") for i in 0..500) + 10
+    // len: 0..10 -> 6 (10), 10..100 -> 7 (90), 100..500 -> 8 (400) => 60+630+3200 = 3890
+    // sum(0..500) = 124750; total = 124750 + 3890 + 10 = 128650
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "128650");
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn py_subset_and_local_import_match_python3() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("oxpy_py_sub_{}_{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp py dir");
+
+    let helper_py = dir.join("helper.py");
+    fs::write(
+        &helper_py,
+        "def add_bonus(x: int) -> int:\n    return x + 1\n",
+    )
+    .expect("write helper.py");
+
+    let main_py = dir.join("main.py");
+    fs::write(
+        &main_py,
+        "\
+from helper import add_bonus
+
+def classify(n: int) -> int:
+    match n:
+        case 0:
+            return 10
+        case 1:
+            return 20
+        case _:
+            return n * 2
+
+def main():
+    nums: list[int] = [0, 1, 3, 4]
+    lookup: dict[int, int] = {0: 10, 1: 20}
+    total: int = 0
+    for x in nums:
+        total += add_bonus(classify(x))
+    i: int = 0
+    while i < 2:
+        if len(lookup) == 2:
+            total += 2
+        i += 1
+    print(total)
+
+if __name__ == \"__main__\":
+    main()
+",
+    )
+    .expect("write main.py");
+
+    let oxpy_out = run_oxpy(&["run", main_py.to_str().unwrap(), "--cache"]);
+    assert!(
+        oxpy_out.status.success(),
+        "oxpy run main.py failed:\n{}",
+        String::from_utf8_lossy(&oxpy_out.stderr)
+    );
+    let py_out = Command::new("python3")
+        .arg(&main_py)
+        .output()
+        .expect("run python3 on main.py");
+    assert!(
+        py_out.status.success(),
+        "python3 main.py failed:\n{}",
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&oxpy_out.stdout).trim(),
+        String::from_utf8_lossy(&py_out.stdout).trim()
+    );
+    assert_eq!(String::from_utf8_lossy(&oxpy_out.stdout).trim(), "52");
+
+    // Also verify existing benchmark .py entrypoints that stay inside the typed subset.
+    let fib_oxpy = run_oxpy(&["run", "benchmarks/fib.py"]);
+    assert!(
+        fib_oxpy.status.success(),
+        "oxpy run benchmarks/fib.py failed:\n{}",
+        String::from_utf8_lossy(&fib_oxpy.stderr)
+    );
+    let fib_py = Command::new("python3")
+        .current_dir(repo_root())
+        .arg("benchmarks/fib.py")
+        .output()
+        .expect("run python3 benchmarks/fib.py");
+    assert!(fib_py.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&fib_oxpy.stdout).trim(),
+        String::from_utf8_lossy(&fib_py.stdout).trim()
+    );
+
+    let startup_oxpy = run_oxpy(&["run", "benchmarks/startup.py"]);
+    assert!(
+        startup_oxpy.status.success(),
+        "oxpy run benchmarks/startup.py failed:\n{}",
+        String::from_utf8_lossy(&startup_oxpy.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn py_source_kind_cache_and_extension_rejection() {
+    assert_eq!(
+        oxpyc::cache::SourceKind::from_path(Path::new("a.oxp")).unwrap(),
+        oxpyc::cache::SourceKind::Oxp
+    );
+    assert_eq!(
+        oxpyc::cache::SourceKind::from_path(Path::new("a.py")).unwrap(),
+        oxpyc::cache::SourceKind::Py
+    );
+    assert!(oxpyc::cache::SourceKind::from_path(Path::new("a.txt")).is_err());
+
+    let h_oxp = oxpyc::cache::toolchain_fingerprint_with_source_kind(
+        oxpyc::cache::BackendKind::RustcStage1,
+        oxpyc::cache::SourceKind::Oxp,
+        None,
+        None,
+        Some("x86_64-unknown-linux-gnu"),
+        None,
+    );
+    let h_py = oxpyc::cache::toolchain_fingerprint_with_source_kind(
+        oxpyc::cache::BackendKind::RustcStage1,
+        oxpyc::cache::SourceKind::Py,
+        None,
+        None,
+        Some("x86_64-unknown-linux-gnu"),
+        None,
+    );
+    assert_ne!(h_oxp, h_py);
+
+    let bad = temp_oxp_file("notes.txt", "def main():\n    pass\n");
+    let out = run_oxpy(&["check", bad.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("unsupported input extension") && stderr.contains(".oxp") && stderr.contains(".py"),
+        "unexpected stderr:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(bad.parent().unwrap());
+}
+
+#[test]
+fn py_rejects_dynamic_constructs_with_spans() {
+    let cases = [
+        (
+            "py_eval.py",
+            "def main():\n    x = eval(\"1 + 1\")\n",
+            "RES001",
+            ":2:9",
+        ),
+        (
+            "py_globals.py",
+            "def main():\n    x = globals()\n",
+            "RES001",
+            ":2:9",
+        ),
+        (
+            "py_getattr.py",
+            "def main():\n    x = getattr(1, \"a\")\n",
+            "RES001",
+            ":2:9",
+        ),
+        (
+            "py_dunder_import.py",
+            "def main():\n    x = __import__(\"os\")\n",
+            "RES011",
+            ":2:9",
+        ),
+        (
+            "py_vars.py",
+            "def main():\n    x = vars()\n",
+            "RES011",
+            ":2:9",
+        ),
+        (
+            "py_dir.py",
+            "def main():\n    x = dir()\n",
+            "RES011",
+            ":2:9",
+        ),
+        (
+            "py_compile.py",
+            "def main():\n    x = compile(\"1\", \"a\", \"eval\")\n",
+            "RES011",
+            ":2:9",
+        ),
+        (
+            "py_breakpoint.py",
+            "def main():\n    breakpoint()\n",
+            "RES011",
+            ":2:5",
+        ),
+        (
+            "py_monkey_type.py",
+            "struct Item:\n    tag: int\n\ndef main():\n    Item.tag = 2\n",
+            "RES011",
+            ":5:5",
+        ),
+        (
+            "py_untyped_param.py",
+            "def bad(x) -> int:\n    return x\n",
+            "RES012",
+            ":1:9",
+        ),
+        (
+            "py_main_guard.py",
+            "def main():\n    pass\n\nif __name__ == \"__main__\":\n    print(1)\n",
+            "PAR010",
+            ":5:5",
+        ),
+    ];
+
+    for (name, src, code, span) in cases {
+        let file = temp_oxp_file(name, src);
+        let out = run_oxpy(&["check", file.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{name}: expected failure with {code}, got success"
+        );
+        assert!(
+            stderr.contains(code) && stderr.contains(span),
+            "{name}: expected {code} at {span}, got:\n{stderr}"
+        );
+        let _ = fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    // Also verify monkey-patching an imported .py module attribute is rejected with RES011.
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("oxpy_py_mp_{}_{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp monkey-patch dir");
+    fs::write(dir.join("helper.py"), "def ok() -> int:\n    return 1\n").unwrap();
+    let entry = dir.join("main.py");
+    fs::write(&entry, "import helper\n\ndef main():\n    helper.foo = 1\n").unwrap();
+    let out = run_oxpy(&["check", entry.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("RES011") && stderr.contains(":4:5"),
+        "expected RES011 at :4:5 for module monkey-patch, got:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn py_build_standalone_executable_matches_python3() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("oxpy_py_bin_{}_{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp py bin dir");
+
+    let app_py = dir.join("app.py");
+    let app_src = "\
+def score(n: int) -> int:
+    if n == 0:
+        return 10
+    elif n == 1:
+        return 20
+    else:
+        return n * 3
+
+def main():
+    nums: list[int] = [0, 1, 2, 4]
+    counts: dict[int, int] = {}
+    num_len: int = len(nums)
+    total: int = 0
+    for x in nums:
+        val: int = score(x)
+        counts[x] = val
+        total += counts[x]
+    counts[0] += 5
+    total += counts[0]
+    i: int = 0
+    while i < len(counts):
+        total += 1
+        i += 1
+    total += len(counts) + num_len
+    print(f\"total={total} head={counts[0]} n={len(counts)}\")
+
+if __name__ == \"__main__\":
+    main()
+";
+    fs::write(&app_py, app_src).expect("write app.py");
+
+    let out_bin = dir.join("app_bin");
+    let build_out = run_oxpy(&[
+        "build",
+        app_py.to_str().unwrap(),
+        "-o",
+        out_bin.to_str().unwrap(),
+    ]);
+    assert!(
+        build_out.status.success(),
+        "oxpy build app.py failed:\n{}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    assert!(out_bin.is_file(), "expected standalone binary to be created");
+
+    // Execute the compiled native binary directly with no Python runtime.
+    let bin_out = Command::new(&out_bin)
+        .output()
+        .expect("execute standalone native binary");
+    assert!(
+        bin_out.status.success(),
+        "native binary failed:\n{}",
+        String::from_utf8_lossy(&bin_out.stderr)
+    );
+
+    let py_out = Command::new("python3")
+        .arg(&app_py)
+        .output()
+        .expect("execute python3 on app.py");
+    assert!(
+        py_out.status.success(),
+        "python3 app.py failed:\n{}",
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+
+    let native_stdout = String::from_utf8_lossy(&bin_out.stdout);
+    let py_stdout = String::from_utf8_lossy(&py_out.stdout);
+    assert_eq!(native_stdout.trim(), py_stdout.trim());
+    assert_eq!(native_stdout.trim(), "total=75 head=15 n=4");
+
+    // Verify omitting `-o` defaults to `./<stem>` in the working directory.
+    let default_build = Command::new(oxpy_bin())
+        .current_dir(&dir)
+        .args(["build", app_py.to_str().unwrap()])
+        .output()
+        .expect("run default oxpy build");
+    assert!(
+        default_build.status.success(),
+        "default oxpy build failed:\n{}",
+        String::from_utf8_lossy(&default_build.stderr)
+    );
+    let default_bin = dir.join("app");
+    assert!(default_bin.is_file(), "expected default ./app binary");
+    let default_run = Command::new(&default_bin)
+        .output()
+        .expect("execute default ./app binary");
+    assert!(default_run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&default_run.stdout).trim(),
+        py_stdout.trim()
+    );
+
+    // Verify `oxpy run app.py --cache` produces the same output cleanly.
+    let run_cached = run_oxpy(&["run", app_py.to_str().unwrap(), "--cache"]);
+    assert!(
+        run_cached.status.success(),
+        "oxpy run --cache failed:\n{}",
+        String::from_utf8_lossy(&run_cached.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_cached.stdout).trim(),
+        py_stdout.trim()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn py_dynamic_build_fails_without_partial_binary() {
+    let cases = [
+        (
+            "dyn_eval.py",
+            "def main():\n    x = eval(\"1 + 1\")\n    print(x)\n",
+            "RES001",
+            ":2:9",
+            true,
+        ),
+        (
+            "dyn_import.py",
+            "def main():\n    m = __import__(\"os\")\n    print(m)\n",
+            "RES011",
+            ":2:9",
+            true,
+        ),
+        (
+            "dyn_untyped.py",
+            "def f(x) -> int:\n    return x\n\ndef main():\n    print(f(1))\n",
+            "RES012",
+            ":1:7",
+            false,
+        ),
+    ];
+
+    for (name, src, code, span, suggest_interp) in cases {
+        let file = temp_oxp_file(name, src);
+        let dir = file.parent().unwrap();
+        let out_bin = dir.join("should_not_exist");
+        let out = run_oxpy(&[
+            "build",
+            file.to_str().unwrap(),
+            "-o",
+            out_bin.to_str().unwrap(),
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{name}: expected build failure, got success"
+        );
+        assert!(
+            stderr.contains(code) && stderr.contains(span),
+            "{name}: expected {code} at {span}, got:\n{stderr}"
+        );
+        if suggest_interp {
+            assert!(
+                stderr.contains("rpy") && stderr.contains("python3"),
+                "{name}: expected rpy/python3 suggestion, got:\n{stderr}"
+            );
+        }
+        assert!(
+            !out_bin.exists(),
+            "{name}: partial output binary should not exist at {}",
+            out_bin.display()
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn py_rejects_usize_i64_mismatch_before_rustc() {
+    let cases = [
+        (
+            "py_usize_ann.py",
+            "def main():\n    nums: list[int] = [1, 2]\n    n: int = nums.len()\n    print(n)\n",
+            ":3:5",
+        ),
+        (
+            "py_usize_bin.py",
+            "def main():\n    nums: list[int] = [1, 2]\n    total: int = 1 + nums.len()\n    print(total)\n",
+            ":3:18",
+        ),
+        (
+            "py_usize_ret.py",
+            "def count(nums: list[int]) -> int:\n    return nums.len()\n\ndef main():\n    print(count([1]))\n",
+            ":2:5",
+        ),
+        (
+            "py_len_to_usize.py",
+            "def main():\n    nums: list[int] = [1, 2]\n    n: usize = len(nums)\n    print(n)\n",
+            ":3:5",
+        ),
+    ];
+
+    for (name, src, span) in cases {
+        let file = temp_oxp_file(name, src);
+        let dir = file.parent().unwrap();
+        let out_bin = dir.join("no_bin");
+        let out = run_oxpy(&[
+            "build",
+            file.to_str().unwrap(),
+            "-o",
+            out_bin.to_str().unwrap(),
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}: expected RES013 failure");
+        assert!(
+            stderr.contains("RES013") && stderr.contains(span),
+            "{name}: expected RES013 at {span}, got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("E0308"),
+            "{name}: expected RES013 before rustc E0308, got:\n{stderr}"
+        );
+        assert!(!out_bin.exists(), "{name}: partial binary should not exist");
+        let _ = fs::remove_dir_all(dir);
+    }
 }

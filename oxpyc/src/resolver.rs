@@ -19,6 +19,15 @@ pub const FORBIDDEN_BUILTINS: &[&str] = &[
     "locals",
 ];
 
+/// Additional Python reflection/dynamic helpers rejected in static `.py` mode (`RES011`).
+pub const FORBIDDEN_PY_DYNAMIC: &[&str] = &[
+    "__import__",
+    "vars",
+    "dir",
+    "compile",
+    "breakpoint",
+];
+
 pub fn resolve_program(
     entry_path: &Path,
     entry_src: String,
@@ -109,27 +118,31 @@ fn load_imports(
             continue;
         }
 
-        let rel_path = imp.module.join("/") + ".oxp";
-        let mut candidates = vec![base_dir.join(&rel_path)];
-        if let Some(stdlib) = stdlib_dir {
-            candidates.push(stdlib.join(&rel_path));
-            if imp.module[0] == "stdlib" && imp.module.len() > 1 {
-                let stripped = imp.module[1..].join("/") + ".oxp";
-                candidates.push(stdlib.join(stripped));
+        let rel_base = imp.module.join("/");
+        let mut candidates = Vec::new();
+        for ext in [".oxp", ".py"] {
+            let rel_path = format!("{rel_base}{ext}");
+            candidates.push(base_dir.join(&rel_path));
+            if let Some(stdlib) = stdlib_dir {
+                candidates.push(stdlib.join(&rel_path));
+                if imp.module[0] == "stdlib" && imp.module.len() > 1 {
+                    let stripped = format!("{}{ext}", imp.module[1..].join("/"));
+                    candidates.push(stdlib.join(stripped));
+                }
             }
+            // Also probe default sibling `stdlib-oxp/` relative to working dir.
+            candidates.push(PathBuf::from("stdlib-oxp").join(&rel_path));
         }
-        // Also probe default sibling `stdlib-oxp/` relative to working dir.
-        candidates.push(PathBuf::from("stdlib-oxp").join(&rel_path));
 
         let Some(found) = candidates.into_iter().find(|p| p.is_file()) else {
-            // If it isn't a local `.oxp` file, emit a clear module-not-found error.
+            // If it isn't a local `.oxp`/`.py` module, emit a clear module-not-found error.
             diagnostics.push(
                 Diagnostic::error(
                     "RES002",
                     format!("cannot find module '{}'", imp.module.join(".")),
                     imp.span,
                 )
-                .with_help("ensure the `.oxp` module exists relative to the entry file or in `stdlib-oxp/`"),
+                .with_help("ensure the `.oxp` or `.py` module exists relative to the entry file or in `stdlib-oxp/`"),
             );
             continue;
         };
@@ -325,11 +338,38 @@ pub fn resolve_module(module: &mut IrModule, diagnostics: &mut Vec<Diagnostic>) 
     module.inferred_mut_bindings = inferred_mut;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntWidth {
+    I64,
+    Usize,
+}
+
+impl IntWidth {
+    fn label(self) -> &'static str {
+        match self {
+            IntWidth::I64 => "int (i64)",
+            IntWidth::Usize => "usize",
+        }
+    }
+}
+
+fn int_width_from_type(ty: &TypeExpr) -> Option<IntWidth> {
+    match ty {
+        TypeExpr::Named { path, args, .. } if args.is_empty() => match path.last()?.as_str() {
+            "int" | "i64" => Some(IntWidth::I64),
+            "usize" => Some(IntWidth::Usize),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct BindingInfo {
     key: BindingKey,
     explicit_let: bool,
     explicit_mut: bool,
+    int_width: Option<IntWidth>,
 }
 
 struct FnResolver<'a> {
@@ -338,6 +378,7 @@ struct FnResolver<'a> {
     diagnostics: &'a mut Vec<Diagnostic>,
     scopes: Vec<HashMap<String, BindingInfo>>,
     loop_depth: usize,
+    current_ret_width: Option<IntWidth>,
 }
 
 impl<'a> FnResolver<'a> {
@@ -352,7 +393,52 @@ impl<'a> FnResolver<'a> {
             diagnostics,
             scopes: Vec::new(),
             loop_depth: 0,
+            current_ret_width: None,
         }
+    }
+
+    fn is_py(&self) -> bool {
+        self.module.source_kind == crate::cache::SourceKind::Py
+    }
+
+    fn classify_int_width(&self, expr: &Expr) -> Option<IntWidth> {
+        match expr {
+            Expr::Int(_, _) => Some(IntWidth::I64),
+            Expr::Ident(name, _) => self.lookup(name).and_then(|b| b.int_width),
+            Expr::Call { callee, args, .. } if args.len() == 1 => match callee.as_ref() {
+                Expr::Ident(name, _) if name == "len" => {
+                    if self.is_py() {
+                        Some(IntWidth::I64)
+                    } else {
+                        Some(IntWidth::Usize)
+                    }
+                }
+                Expr::Ident(name, _) if name == "int" => Some(IntWidth::I64),
+                _ => None,
+            },
+            Expr::MethodCall { method, args, .. } if method == "len" && args.is_empty() => {
+                Some(IntWidth::Usize)
+            }
+            Expr::Cast { ty, .. } => int_width_from_type(ty),
+            _ => None,
+        }
+    }
+
+    fn emit_width_mismatch(&mut self, expected: IntWidth, found: IntWidth, span: Span, ctx: &str) {
+        self.diagnostics.push(
+            Diagnostic::error(
+                "RES013",
+                format!(
+                    "mismatched integer width in '.py' mode ({ctx}): expected {}, found {}",
+                    expected.label(),
+                    found.label()
+                ),
+                span,
+            )
+            .with_help(
+                "in '.py' mode, `len(x)` returns `int` (`i64`) while `.len()` returns `usize`; use `len(x)` or cast explicitly",
+            ),
+        );
     }
 
     fn push_scope(&mut self) {
@@ -364,6 +450,7 @@ impl<'a> FnResolver<'a> {
     }
 
     fn bind_param(&mut self, param: &Param) {
+        let int_width = param.ty.as_ref().and_then(int_width_from_type);
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(
                 param.name.clone(),
@@ -371,6 +458,7 @@ impl<'a> FnResolver<'a> {
                     key: BindingKey::from_span(param.span),
                     explicit_let: false,
                     explicit_mut: matches!(param.self_kind, Some(SelfKind::MutValue)),
+                    int_width,
                 },
             );
         }
@@ -395,12 +483,32 @@ impl<'a> FnResolver<'a> {
     }
 
     fn resolve_fn(&mut self, f: &FnDef) {
+        let prev_ret = self.current_ret_width;
+        self.current_ret_width = f.ret_type.as_ref().and_then(int_width_from_type);
         self.push_scope();
         for p in &f.params {
+            if self.is_py()
+                && p.self_kind.is_none()
+                && p.ty.is_none()
+                && p.name != "self"
+            {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "RES012",
+                        format!(
+                            "parameter '{}' in '.py' mode requires a static type annotation",
+                            p.name
+                        ),
+                        p.span,
+                    )
+                    .with_help("annotate the parameter explicitly, e.g. `def f(x: int) -> int:`"),
+                );
+            }
             self.bind_param(p);
         }
         self.resolve_block(&f.body);
         self.pop_scope();
+        self.current_ret_width = prev_ret;
     }
 
     fn resolve_block(&mut self, stmts: &[Stmt]) {
@@ -413,13 +521,21 @@ impl<'a> FnResolver<'a> {
         match stmt {
             Stmt::Let {
                 name,
+                ty,
                 explicit_let,
                 explicit_mut,
                 value,
                 span,
-                ..
             } => {
                 self.resolve_expr(value);
+                let declared_width = ty.as_ref().and_then(int_width_from_type);
+                let val_width = self.classify_int_width(value);
+                if self.is_py()
+                    && let (Some(exp), Some(got)) = (declared_width, val_width)
+                    && exp != got
+                {
+                    self.emit_width_mismatch(exp, got, *span, "annotation");
+                }
                 if let Some(scope) = self.scopes.last_mut() {
                     scope.insert(
                         name.clone(),
@@ -427,6 +543,7 @@ impl<'a> FnResolver<'a> {
                             key: BindingKey::from_span(*span),
                             explicit_let: *explicit_let,
                             explicit_mut: *explicit_mut,
+                            int_width: declared_width.or(val_width),
                         },
                     );
                 }
@@ -438,9 +555,17 @@ impl<'a> FnResolver<'a> {
                 span,
             } => {
                 self.resolve_expr(value);
+                let val_width = self.classify_int_width(value);
                 match target {
                     Expr::Ident(name, _) => {
-                        if let Some(_existing) = self.lookup(name) {
+                        if let Some(existing) = self.lookup(name) {
+                            let target_width = existing.int_width;
+                            if self.is_py()
+                                && let (Some(exp), Some(got)) = (target_width, val_width)
+                                && exp != got
+                            {
+                                self.emit_width_mismatch(exp, got, *span, "assignment");
+                            }
                             self.mark_mutated(name);
                         } else if *op == AssignOp::Assign {
                             // First implicit assignment in Python style creates a new binding.
@@ -451,12 +576,37 @@ impl<'a> FnResolver<'a> {
                                         key: BindingKey::from_span(*span),
                                         explicit_let: false,
                                         explicit_mut: false,
+                                        int_width: val_width,
                                     },
                                 );
                             }
                         }
                     }
                     other => {
+                        if let Expr::Field { object, .. } = other
+                            && let Expr::Ident(root_name, _) = object.as_ref()
+                        {
+                            let is_imported_mod = self.module.symbols.imports.iter().any(|imp| {
+                                imp.alias.as_deref() == Some(root_name.as_str())
+                                    || imp.module.last().map(|s| s.as_str())
+                                        == Some(root_name.as_str())
+                            });
+                            let is_type = self.module.symbols.is_struct(root_name)
+                                || self.module.symbols.enums.contains_key(root_name)
+                                || self.module.symbols.traits.contains(root_name);
+                            if is_imported_mod || is_type {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "RES011",
+                                        format!(
+                                            "monkey-patching attribute on '{root_name}' is forbidden in Oxpy"
+                                        ),
+                                        *span,
+                                    )
+                                    .with_help("define static fields or methods directly inside the struct/module declaration"),
+                                );
+                            }
+                        }
                         if let Some(root) = extract_root_ident(other) {
                             self.mark_mutated(&root);
                         }
@@ -467,9 +617,16 @@ impl<'a> FnResolver<'a> {
             Stmt::Expr { expr, .. } => {
                 self.resolve_expr(expr);
             }
-            Stmt::Return { value, .. } => {
+            Stmt::Return { value, span } => {
                 if let Some(v) = value {
                     self.resolve_expr(v);
+                    if self.is_py()
+                        && let (Some(exp), Some(got)) =
+                            (self.current_ret_width, self.classify_int_width(v))
+                        && exp != got
+                    {
+                        self.emit_width_mismatch(exp, got, *span, "return");
+                    }
                 }
             }
             Stmt::If {
@@ -557,6 +714,7 @@ impl<'a> FnResolver<'a> {
                             key: BindingKey::from_span(*span),
                             explicit_let: false,
                             explicit_mut: false,
+                            int_width: None,
                         },
                     );
                 }
@@ -577,6 +735,7 @@ impl<'a> FnResolver<'a> {
                                 key: BindingKey::from_span(pattern.span()),
                                 explicit_let: false,
                                 explicit_mut: false,
+                                int_width: None,
                             },
                         );
                     }
@@ -635,9 +794,36 @@ impl<'a> FnResolver<'a> {
             Expr::Unary { expr: inner, .. } | Expr::Try { expr: inner, .. } | Expr::Cast { expr: inner, .. } => {
                 self.resolve_expr(inner);
             }
-            Expr::Binary { left, right, .. } => {
+            Expr::Binary {
+                left,
+                op,
+                right,
+                span,
+            } => {
                 self.resolve_expr(left);
                 self.resolve_expr(right);
+                if self.is_py()
+                    && matches!(
+                        op,
+                        BinaryOp::Add
+                            | BinaryOp::Sub
+                            | BinaryOp::Mul
+                            | BinaryOp::Div
+                            | BinaryOp::Mod
+                            | BinaryOp::FloorDiv
+                            | BinaryOp::Eq
+                            | BinaryOp::NotEq
+                            | BinaryOp::Lt
+                            | BinaryOp::LtEq
+                            | BinaryOp::Gt
+                            | BinaryOp::GtEq
+                    )
+                    && let (Some(lw), Some(rw)) =
+                        (self.classify_int_width(left), self.classify_int_width(right))
+                    && lw != rw
+                {
+                    self.emit_width_mismatch(lw, rw, *span, "binary operator");
+                }
             }
             Expr::Field { object, .. } => {
                 self.resolve_expr(object);
@@ -709,14 +895,22 @@ fn check_forbidden_expr(expr: &Expr, diagnostics: &mut Vec<Diagnostic>) {
             Expr::Ident(name, span) if is_forbidden_builtin(name) => {
                 emit_forbidden_diag(name, *span, diagnostics);
             }
+            Expr::Ident(name, span) if FORBIDDEN_PY_DYNAMIC.contains(&name.as_str()) => {
+                emit_forbidden_py_dynamic_diag(name, *span, diagnostics);
+            }
             Expr::Field { field, .. } if is_forbidden_builtin(field) => {
                 emit_forbidden_diag(field, callee.span(), diagnostics);
             }
+            Expr::Field { field, .. } if FORBIDDEN_PY_DYNAMIC.contains(&field.as_str()) => {
+                emit_forbidden_py_dynamic_diag(field, callee.span(), diagnostics);
+            }
             Expr::Path(parts, span) => {
-                if let Some(last) = parts.last()
-                    && is_forbidden_builtin(last)
-                {
-                    emit_forbidden_diag(last, *span, diagnostics);
+                if let Some(last) = parts.last() {
+                    if is_forbidden_builtin(last) {
+                        emit_forbidden_diag(last, *span, diagnostics);
+                    } else if FORBIDDEN_PY_DYNAMIC.contains(&last.as_str()) {
+                        emit_forbidden_py_dynamic_diag(last, *span, diagnostics);
+                    }
                 }
             }
             _ => {}
@@ -726,6 +920,17 @@ fn check_forbidden_expr(expr: &Expr, diagnostics: &mut Vec<Diagnostic>) {
         }
         _ => {}
     }
+}
+
+fn emit_forbidden_py_dynamic_diag(name: &str, span: Span, diagnostics: &mut Vec<Diagnostic>) {
+    diagnostics.push(
+        Diagnostic::error(
+            "RES011",
+            format!("dynamic Python helper '{name}' is unsupported in Oxpy static mode"),
+            span,
+        )
+        .with_help("remove dynamic reflection/import calls for native compilation, or run this script with `rpy` or `python3`"),
+    );
 }
 
 fn check_forbidden_expr_recursive(expr: &Expr, diagnostics: &mut Vec<Diagnostic>) {
@@ -871,7 +1076,7 @@ fn emit_forbidden_diag(name: &str, span: Span, diagnostics: &mut Vec<Diagnostic>
         )
         .with_label(format!("'{name}' relies on runtime reflection or dynamic code execution"))
         .with_note("Oxpy guarantees static typing, ownership checking, and zero runtime eval/reflection")
-        .with_help("use typed structs, enums, traits, match expressions, or explicit HashMap lookups instead"),
+        .with_help("use typed structs, enums, traits, match expressions, or explicit dict lookups; for dynamic Python, run with `rpy` or `python3`"),
     );
 }
 
