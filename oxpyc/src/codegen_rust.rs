@@ -710,7 +710,20 @@ impl Emitter {
                 let r = self.fmt_expr(right, module);
                 match op {
                     BinaryOp::Pow => format!("({l}).pow(({r}) as u32)"),
-                    BinaryOp::FloorDiv => format!("({l}).div_euclid({r})"),
+                    BinaryOp::FloorDiv => {
+                        if module.source_kind == SourceKind::Py {
+                            format!(
+                                "{{ let __oxpy_a = {l}; let __oxpy_b = {r}; let __oxpy_q = __oxpy_a / __oxpy_b; let __oxpy_r = __oxpy_a % __oxpy_b; if __oxpy_r != 0 && (__oxpy_r < 0) != (__oxpy_b < 0) {{ __oxpy_q - 1 }} else {{ __oxpy_q }} }}"
+                            )
+                        } else {
+                            format!("({l}).div_euclid({r})")
+                        }
+                    }
+                    BinaryOp::Mod if module.source_kind == SourceKind::Py => {
+                        format!(
+                            "{{ let __oxpy_a = {l}; let __oxpy_b = {r}; let __oxpy_r = __oxpy_a % __oxpy_b; if __oxpy_r != 0 && (__oxpy_r < 0) != (__oxpy_b < 0) {{ __oxpy_r + __oxpy_b }} else {{ __oxpy_r }} }}"
+                        )
+                    }
                     _ => {
                         let op_str = match op {
                             BinaryOp::Or => "||",

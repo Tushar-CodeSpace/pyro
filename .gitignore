@@ -1,6 +1,8 @@
 # Build artifacts
 /target/
 /oxpyc/target/
+/oxpy-rt/target/
+/oxpy-backend-cranelift/target/
 /build/
 *.rs.gen
 *.oxp.rs
