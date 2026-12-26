@@ -44,10 +44,20 @@ On compilation failure, `oxpy build` removes any partial output binary (`RES`/`V
 - **Move semantics in `for` loops:** `for x in nums:` consumes `nums` following Rust ownership rules, so reading `len(nums)` after iterating fails with `E0382`. Compute lengths before the loop or borrow explicitly.
 - **Unsupported syntax:** `class` declarations (`PAR004`; use `struct` + `impl` in `.oxp`) and `is not None` identity checks (`PAR001`).
 - **Frozen `rpy` v0.1.0 differences:** Standalone `rpy` v0.1.0 executes dynamic Python 3 bytecode (including `eval`-free runtime exceptions and untyped functions), but does not parse parameter type annotations or `match`/`case`. Use `rpy` or `python3` for dynamic scripts that fall outside `oxpyc`'s static subset.
-- **Integer width rule:** `len(x)` returns `int` (`i64`) in `.py` mode, whereas calling the Rust method `.len()` directly returns `usize`. Mixing the two triggers `RES013` before `rustc` runs.
+- **Integer width rule:** `len(x)` returns `int` (`i64`) in `.py` mode, whereas calling the Rust method `.len()` directly returns `usize`. Mixing the two (including `len(nums) == nums.len()`, `1 + nums.len()`, `n: int = nums.len()`, `n: usize = len(nums)`, or returning `nums.len()` from `-> int`) triggers `RES013` before `rustc` runs.
+- **Entrypoint guard rule:** Only `if __name__ == "__main__":` with `main()` or `pass` is permitted at module top level. Top-level `if True:`, assignments like `x = 1`, `print(...)`, or calls to functions other than `main()` fail with `PAR010` and write no partial binary.
+- **Dict subscripts in f-strings:** Integer-keyed dict lookups such as `f"{counts[0]}"` and `f"{counts[k]}"` lower cleanly via the active emitter scope (preserving `dict_vars` inside f-string parsing).
 
-## Stage-2 Promotion Checklist
+## CI & External `rpy` Parity
 
-- `feat/stage2-convergence` commits (`70b1e53`, `ba6d1d2`, plus this pass) leave `main` (`b212aec`), `v0.1.0`, and standalone `rpy` (`7f5b3cd`) untouched.
-- Remote CI runs on `pull_request` (`.github/workflows/ci.yml` does not trigger `on.push` for feature branches).
-- Gate before merging into `main`: ASCII/zero-emoji lint green, `RUSTFLAGS="-D warnings" cargo test` and `cargo build --release` green, differential benchmark smoke green, and `docs/py-subset.md` reviewed.
+- `oxpy` CI (`.github/workflows/ci.yml`) runs ASCII/zero-emoji lint, `oxpyc` `cargo test` and `cargo build --release` under `RUSTFLAGS="-D warnings"`, and the `benchmarks/run_benchmarks.py` smoke check (warmup `1`, runs `3`).
+- Because `rpy` v0.1.0 (`7f5b3cd`) lives in its own standalone repository, `oxpy` CI logs `rpy/ not present in this checkout; skipping.` Run `rpy` regression checks locally with:
+
+```bash
+RUSTFLAGS="-D warnings" cargo test --manifest-path /home/snyder/ideas/rpy/Cargo.toml --quiet
+```
+
+## Promotion History
+
+- Stage-2 contract, benchmarks, `.py` frontend, `RES013`, and this guide merged to `main` via PR #1 (`aaa2d09`, CI run `51988453738`), leaving `v0.1.0` pinned at `b212aec` and standalone `rpy` at `7f5b3cd`.
+- See [stage2-backend-plan.md](stage2-backend-plan.md) for the shared contract surface exported to future Stage-2 backends.
