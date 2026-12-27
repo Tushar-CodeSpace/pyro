@@ -1,4 +1,4 @@
-# Getting Started with Oxpy
+# Getting Started with pyro
 
 This guide walks through building your first standalone executable, compiling a multi-file package, and inspecting incompatible code with `--compat`.
 
@@ -8,7 +8,13 @@ This guide walks through building your first standalone executable, compiling a 
 cargo build --manifest-path oxpyc/Cargo.toml --release
 ```
 
-The binary is created at `oxpyc/target/release/oxpy`. Commands below assume it is on your `PATH` (or invoked as `./oxpyc/target/release/oxpy`).
+The Stage-1 binary is currently emitted at `oxpyc/target/release/oxpy` (internal crate name unchanged). Commands below assume it is on your `PATH` as `pyro` (via symlink or alias, or invoke `./oxpyc/target/release/oxpy` directly).
+
+To also build the bundled dynamic Python 3 subset interpreter:
+
+```bash
+cargo build --manifest-path tools/rpy/Cargo.toml --release
+```
 
 ## 2. Your First Executable
 
@@ -40,24 +46,24 @@ if __name__ == "__main__":
 Build and run it as a standalone binary:
 
 ```bash
-oxpy build app.py -o app
+pyro build app.py -o app
 ./app
 ```
 
-When `-o` is omitted, `oxpy build app.py` writes `./app` in the current working directory.
+When `-o` is omitted, `pyro build app.py` writes `./app` in the current working directory.
 
 For fast edit-run loops, enable the transitive build cache:
 
 ```bash
-oxpy run app.py --cache
-oxpy run app.py --cache -- arg1 arg2
+pyro run app.py --cache
+pyro run app.py --cache -- arg1 arg2
 ```
 
-If compilation or verification fails, `oxpy build` removes any partial output binary.
+If compilation or verification fails, `pyro build` removes any partial output binary.
 
 ## 3. Multi-File Projects and Packages
 
-Oxpy accepts a project directory directly and probes entrypoints in this order:
+`pyro` accepts a project directory directly and probes entrypoints in this order:
 
 1. `main.py`
 2. `__main__.py`
@@ -77,26 +83,26 @@ examples/project_demo/
 Build or run the entire directory:
 
 ```bash
-oxpy build examples/project_demo -o project_demo_bin
+pyro build examples/project_demo -o project_demo_bin
 ./project_demo_bin
 
-oxpy run examples/project_demo --cache
+pyro run examples/project_demo --cache
 ```
 
-When `-o` is omitted for a project directory, Oxpy defaults to `./<dir_name>`. If you run `oxpy build my_project` from right outside `my_project/`, Oxpy detects the directory collision and asks you to pass `-o <out_bin>`.
+When `-o` is omitted for a project directory, `pyro` defaults to `./<dir_name>`. If you run `pyro build my_project` from right outside `my_project/`, `pyro` detects the directory collision and asks you to pass `-o <out_bin>`.
 
 Every imported `.py` module (including `__init__.py`) is tracked in `.oxpy-cache/` v2 by canonical path and content hash. Editing a nested helper automatically invalidates the cached binary.
 
 ## 4. Inspecting Existing Projects with `--compat` / `--fallback`
 
-If you point Oxpy at an existing Python project that uses dynamic constructs or unannotated functions, pass `--compat` (or its alias `--fallback`):
+If you point `pyro` at an existing Python project that uses dynamic constructs or unannotated functions, pass `--compat` (or its alias `--fallback`):
 
 ```bash
-oxpy check path/to/project --compat
-oxpy build path/to/project --compat -o out_bin
+pyro check path/to/project --compat
+pyro build path/to/project --compat -o out_bin
 ```
 
-Instead of stopping early or silently falling back to CPython, `--compat` prints a structured compatibility report listing every blocking diagnostic with exact `file:line:col` spans, diagnostic codes, and guidance on whether to refactor to the static subset or run with `rpy` or `python3`. No partial native binary is written.
+Instead of stopping early or silently falling back to CPython, `--compat` prints a structured compatibility report listing every blocking diagnostic with exact `file:line:col` spans, diagnostic codes, and guidance on whether to refactor to the static subset or run with `tools/rpy` or `python3`. No partial native binary is written.
 
 ## 5. Next Steps
 

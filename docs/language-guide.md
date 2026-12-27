@@ -1,6 +1,6 @@
 # Language Guide (`.py` Static Subset)
 
-`.py` is the only user-facing source extension in Oxpy. This guide describes what compiles in strict native mode, how key semantics match Python 3, and where Oxpy intentionally diverges.
+`.py` is the only user-facing source extension in `pyro`. This guide describes what compiles in strict native mode, how key semantics match Python 3, and where `pyro` intentionally diverges.
 
 ## Entrypoints
 

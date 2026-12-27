@@ -61,12 +61,16 @@ jobs:
 
       - name: Test and build rpy (if present)
         run: |
-          if [ -f rpy/Cargo.toml ]; then
+          if [ -f tools/rpy/Cargo.toml ]; then
+            cd tools/rpy
+            cargo test
+            cargo build --release
+          elif [ -f rpy/Cargo.toml ]; then
             cd rpy
             cargo test
             cargo build --release
           else
-            echo "rpy/ not present in this checkout; skipping."
+            echo "rpy not present in this checkout; skipping."
           fi
 
       - name: Differential benchmark smoke check

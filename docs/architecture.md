@@ -1,13 +1,14 @@
 # Architecture
 
-Oxpy separates its zero-dependency Stage-1 compiler, minimal C-ABI runtime helpers, and experimental Stage-2 Cranelift backend into independent crates so the default compiler stays fast and dependency-free.
+`pyro` consolidates the zero-dependency Stage-1 compiler, minimal C-ABI runtime helpers, isolated Stage-2 Cranelift backend, and bundled dynamic Python 3 bytecode interpreter (`tools/rpy`) in a single repository. Internal crate names remain unchanged (`oxpyc`, `oxpy-rt`, `oxpy-backend-cranelift`, `rpy`).
 
 ## Crate Layout
 
 ```text
-oxpyc/                  Stage-1 compiler (binary `oxpy` + contract library, std-only)
+oxpyc/                  Stage-1 compiler (binary `oxpy`, aliased as `pyro` + contract library, std-only)
 oxpy-rt/                C-ABI runtime helpers for Stage-2 backends (std-only)
-oxpy-backend-cranelift/ Slice-0 Cranelift 0.139.1 JIT backend
+oxpy-backend-cranelift/ Isolated Cranelift 0.139.1 JIT backend (slices 0-3 and 8)
+tools/rpy/              Bundled dynamic Python 3 subset bytecode interpreter (v0.1.0, std-only)
 ```
 
 ### `oxpyc` (Stage 1)
@@ -44,14 +45,14 @@ Ambient `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` are intentionally not forwarde
 
 ### `oxpy-backend-cranelift`
 
-Isolated Cranelift `0.139.1` JIT backend implementing slices 0, 1, and 2:
+Isolated Cranelift `0.139.1` JIT backend implementing slices 0-3 and 8:
 
 - Consumes `oxpyc`'s crate-root contract and enforces `oxpyc::verify_program(&ir)` before emitting IR.
-- Links `oxpy_rt_floor_div_i64`, `oxpy_rt_mod_i64`, `oxpy_rt_list_*`, `oxpy_rt_dict_*`, and `oxpy_rt_str_dict_*` into `JITBuilder`.
-- Lowers pure `i64` functions (0..=2 args, literals, locals, `=`/`+=`/`-=`/`*=`/`/=`/`%=`, `+`/`-`/`*`/`//`/`%`, comparisons, `and`/`or`/`not`, `if`/`elif`/`else`, nested `while` loops with `break`/`continue`, conditional expressions, `return`, `pass`).
-- Lowers local opaque `list[int]`, `dict[int, int]`, and `dict[str, int]` (string-literal keys via anonymous read-only `JITModule` data segments), frees live handles on exit and before reassignment, transfers ownership cleanly on `return list_var` (no double-free), and rejects container-to-container aliasing loudly.
-- Exposes `call_i64`, safe `call_i64_list` (returning `Vec<i64>`), and safe `call_str_dict` (returning `HashMap<String, i64>`), transferring container ownership symmetrically via `emit_frees_except`.
-- Verified by 3-way differential parity tests against Stage-1 `oxpyc` and `python3` across `i64` branching, `//`/`%`, `while`/`break`/`continue`, nested `while`, `list[int]`, `dict[int, int]`, and `dict[str, int]`.
+- Links `oxpy_rt_floor_div_i64`, `oxpy_rt_mod_i64`, `oxpy_rt_list_*`, `oxpy_rt_dict_*`, and `oxpy_rt_str_dict_*` into `JITBuilder`, plus backend-local guarded math helpers (`oxpy_cl_math_{floor,ceil,trunc,sqrt}`) without modifying `oxpy-rt` (`RUNTIME_ABI_VERSION = 3`).
+- Lowers pure `i64` and `f64` functions (0..=2 args, literals, locals, `=`/`+=`/`-=`/`*=`/`/=`/`%=`, `+`/`-`/`*`/`/`/`//`/`%`, comparisons, `and`/`or`/`not`, `if`/`elif`/`else`, nested `while` loops with `break`/`continue`, conditional expressions, `return`, `pass`, `int`/`float` casts, 2-arg `min`/`max`, and static `math.{floor,ceil,trunc,sqrt,fabs}`).
+- Lowers local opaque `list[int]`, `dict[int, int]`, and `dict[str, int]` (string-literal keys via anonymous read-only `JITModule` data segments), frees live handles on exit and before reassignment, transfers ownership cleanly on `return list_var` / `return dict_var` (no double-free), and rejects container-to-container aliasing loudly.
+- Exposes type-checked `call_i64`, `call_f64`, `call_f64_to_i64`, `call_i64_to_f64`, safe `call_i64_list`, and safe `call_str_dict`, transferring container ownership symmetrically via `emit_frees_except`.
+- Verified by differential parity tests against Stage-1 `oxpyc` and `python3` across `i64` branching, `//`/`%`, `while`/`break`/`continue`, nested `while`, `list[int]`, `dict[int, int]`, `dict[str, int]`, and `f64`/guarded `math`/`min`/`max`.
 - Tested in CI via the path-gated / `workflow_dispatch` `stage2` job in `.github/workflows/ci.yml` so the default `verify` job stays fast.
 
 ## `.oxpy-cache/` v2 Wire Format
@@ -65,6 +66,6 @@ Opt-in via `--cache`. Metadata files use magic `OXPYBC\0` and `CACHE_FORMAT_VERS
 
 Truncated, corrupted, mismatched, or stale entries are rejected and rebuilt cleanly.
 
-## Related Repository: `rpy`
+## Bundled Companion Interpreter: `tools/rpy`
 
-The dynamic Python 3 bytecode interpreter `rpy` (`v0.1.0` at `7f5b3cd`) lives in a separate repository (`/home/snyder/ideas/rpy`). It handles untyped dynamic Python scripts outside `oxpyc`'s static subset and is tested independently.
+The dynamic Python 3 subset bytecode interpreter `rpy` (`v0.1.0`, imported from `7f5b3cd` via `git subtree`) lives in `tools/rpy/`. It handles untyped dynamic Python scripts outside `oxpyc`'s static subset with zero external dependencies (`std` only) and is tested alongside the compiler crates.

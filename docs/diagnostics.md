@@ -1,6 +1,6 @@
 # Diagnostics Reference
 
-Oxpy reports errors with exact `file:line:col` spans before invoking `rustc` whenever possible. On any failure, `oxpy build` removes partial output binaries.
+`pyro` reports errors with exact `file:line:col` spans before invoking `rustc` whenever possible. On any failure, `pyro build` removes partial output binaries.
 
 ## Parser Diagnostics
 
