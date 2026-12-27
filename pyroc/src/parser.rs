@@ -87,12 +87,18 @@ impl Parser {
         }
     }
 
+    fn skip_newlines_and_semicolons(&mut self) {
+        while matches!(self.peek_kind(), TokenKind::Newline | TokenKind::Semicolon) {
+            self.advance();
+        }
+    }
+
     fn expect_newline_or_eof(&mut self) -> Result<(), Diagnostic> {
         if matches!(
             self.peek_kind(),
-            TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
+            TokenKind::Newline | TokenKind::Semicolon | TokenKind::Dedent | TokenKind::Eof
         ) {
-            self.skip_newlines();
+            self.skip_newlines_and_semicolons();
             Ok(())
         } else {
             Err(Diagnostic::error(
@@ -106,19 +112,79 @@ impl Parser {
         }
     }
 
+    fn is_item_start(&self) -> bool {
+        matches!(
+            self.peek_kind(),
+            TokenKind::Pub
+                | TokenKind::Import
+                | TokenKind::From
+                | TokenKind::Struct
+                | TokenKind::Enum
+                | TokenKind::Trait
+                | TokenKind::Impl
+                | TokenKind::Def
+                | TokenKind::Const
+                | TokenKind::Type
+        )
+    }
+
     fn parse_program(&mut self) -> Result<Program, Diagnostic> {
         let start = self.peek().span;
         let mut items = Vec::new();
-        self.skip_newlines();
+        let mut top_stmts = Vec::new();
+        self.skip_newlines_and_semicolons();
         while !matches!(self.peek_kind(), TokenKind::Eof) {
             // Allow standard Python `if __name__ == "__main__": main()` entrypoint guard.
             if self.check(&TokenKind::If) {
                 self.skip_python_main_guard()?;
-                self.skip_newlines();
+                self.skip_newlines_and_semicolons();
                 continue;
             }
-            items.push(self.parse_item()?);
-            self.skip_newlines();
+            if self.is_item_start() {
+                items.push(self.parse_item()?);
+            } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "class") {
+                return Err(Diagnostic::error(
+                    "PAR004",
+                    "Python `class` declarations are not yet supported in static `pyroc` mode",
+                    self.peek().span,
+                )
+                .with_help(
+                    "model data with `struct` or run this script with `pyro-interp` or `python3`",
+                ));
+            } else if self.check(&TokenKind::Return) {
+                return Err(Diagnostic::error(
+                    "PAR004",
+                    "`return` is only valid inside a function",
+                    self.peek().span,
+                ));
+            } else {
+                top_stmts.push(self.parse_stmt()?);
+            }
+            self.skip_newlines_and_semicolons();
+        }
+        if !top_stmts.is_empty() {
+            let has_main = items
+                .iter()
+                .any(|item| matches!(item, Item::Function(f) if f.name == "main"));
+            if has_main {
+                return Err(Diagnostic::error(
+                    "PAR011",
+                    "cannot mix top-level statements with an explicit `def main():`",
+                    top_stmts[0].span(),
+                )
+                .with_help("move top-level statements inside `def main():`"));
+            }
+            let first_span = top_stmts[0].span();
+            let last_span = top_stmts.last().map(|s| s.span()).unwrap_or(first_span);
+            items.push(Item::Function(FnDef {
+                is_pub: false,
+                name: "main".to_string(),
+                type_params: Vec::new(),
+                params: Vec::new(),
+                ret_type: None,
+                body: top_stmts,
+                span: first_span.merge(last_span),
+            }));
         }
         let end = self.peek().span;
         Ok(Program {
@@ -780,10 +846,10 @@ impl Parser {
     fn parse_block(&mut self) -> Result<Vec<Stmt>, Diagnostic> {
         self.expect(&TokenKind::Indent, "indented block")?;
         let mut stmts = Vec::new();
-        self.skip_newlines();
+        self.skip_newlines_and_semicolons();
         while !matches!(self.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
             stmts.push(self.parse_stmt()?);
-            self.skip_newlines();
+            self.skip_newlines_and_semicolons();
         }
         self.expect(&TokenKind::Dedent, "dedent")?;
         Ok(stmts)
@@ -843,7 +909,7 @@ impl Parser {
         let start = self.expect(&TokenKind::Return, "'return'")?.span;
         let value = if matches!(
             self.peek_kind(),
-            TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
+            TokenKind::Newline | TokenKind::Semicolon | TokenKind::Dedent | TokenKind::Eof
         ) {
             None
         } else {
@@ -1874,6 +1940,7 @@ fn split_format_spec(input: &str) -> (&str, Option<&str>) {
 fn describe_token(kind: &TokenKind) -> String {
     match kind {
         TokenKind::Newline => "newline".to_string(),
+        TokenKind::Semicolon => "';'".to_string(),
         TokenKind::Indent => "indentation".to_string(),
         TokenKind::Dedent => "dedent".to_string(),
         TokenKind::Eof => "end of file".to_string(),

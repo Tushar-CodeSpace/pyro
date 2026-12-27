@@ -79,7 +79,7 @@ fn format_compat_report(entry: &Path, diags: &[Diagnostic], source_map: &SourceM
         "note: no native binary was written (--compat never falls back silently to CPython)\n",
     );
     out.push_str(
-        "help: refactor the reported lines to the static `.py` subset, or run this project with `pyro` or `python3`\n",
+        "help: refactor the reported lines to the static `.py` subset, or run this project with `pyro-interp` or `python3`\n",
     );
     out
 }

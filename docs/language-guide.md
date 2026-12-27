@@ -4,12 +4,13 @@
 
 ## Entrypoints
 
-Two top-level entrypoint styles are accepted:
+Three top-level entrypoint styles are accepted:
 
+- Bare top-level script statements (automatically compiled as `main()`; semicolons `;` are supported as statement terminators/separators)
 - Direct `def main():`
 - Standard Python guard `if __name__ == "__main__":` containing only `main()` or `pass` (blank lines are allowed)
 
-Any other top-level `if` statement or imperative guard body fails with `PAR010`.
+Mixing top-level statements with an explicit `def main():` fails with `PAR011`. Any other top-level `if` statement or imperative guard body fails with `PAR010`.
 
 ## Type Hints
 
@@ -62,15 +63,15 @@ Pyro guarantees static typing and zero runtime `eval`/reflection. The following 
 - `RES011`: calls to `__import__`, `vars`, `dir`, `compile`, `breakpoint`, and monkey-patching attribute assignments on imported modules or declared types.
 - `RES012`: untyped non-`self` parameters in `.py` mode.
 
-Use `pyro` or `python3` for scripts requiring dynamic features.
+Use `pyro-interp` or `python3` for scripts requiring dynamic features.
 
-## Known Divergences from CPython and `pyro`
+## Known Divergences from CPython and `pyro-interp`
 
 | Area | Pyro Behavior | Workaround / Alternative |
 | :--- | :--- | :--- |
-| `class` declarations | Rejected at parse time (`PAR004`) | Model data with typed functions/dicts in `.py`, or run with `pyro`/`python3` |
-| `is not None` | Rejected at parse time (`PAR001`) | Use explicit comparisons supported by the parser or run with `pyro`/`python3` |
+| `class` declarations | Rejected at parse time (`PAR004`) | Model data with typed functions/structs/dicts in `.py`, or run with `pyro-interp`/`python3` |
+| `is not None` | Rejected at parse time (`PAR001`) | Use explicit comparisons supported by the parser or run with `pyro-interp`/`python3` |
 | Missing dict key | `d[k]` and `d[k] += v` panic with a Rust error message (no catchable `KeyError`) | Ensure keys are inserted before lookup/update |
 | Move semantics in `for` | `for x in nums:` consumes `nums`, so reading `len(nums)` afterward triggers `E0382` | Capture `n: int = len(nums)` before the loop |
 | CPython C-API extensions | Unsupported | Run with `python3` |
-| Standalone `pyro` v0.1.0 | Executes dynamic Python 3 bytecode and exceptions, but does not parse parameter type hints or `match`/`case` | Choose `pyroc` for typed static binaries and `pyro`/`python3` for dynamic scripts |
+| Standalone `pyro-interp` | Executes dynamic Python 3 bytecode and exceptions, but does not parse parameter type hints or `match`/`case` | Choose `pyro` for typed static binaries and `pyro-interp`/`python3` for dynamic scripts |

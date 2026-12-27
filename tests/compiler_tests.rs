@@ -1607,3 +1607,92 @@ print(math.trunc(-9223372036854775808.0))
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn runs_top_level_script_with_semicolon_via_shorthand_and_build() {
+    let file = temp_oxp_file("hello_script.py", "print(\"Hello from PyRo!\");");
+    let out_run = run_pyro(&[file.to_str().unwrap()]);
+    assert!(
+        out_run.status.success(),
+        "shorthand run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_run.stdout),
+        String::from_utf8_lossy(&out_run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_run.stdout),
+        "Hello from PyRo!\n"
+    );
+
+    let bin = file.parent().unwrap().join("hello_script_bin");
+    let out_build = run_pyro(&["build", file.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert!(
+        out_build.status.success(),
+        "build failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&out_build.stderr)
+    );
+    let exec = Command::new(&bin).output().expect("run built binary");
+    assert!(exec.status.success());
+    assert_eq!(String::from_utf8_lossy(&exec.stdout), "Hello from PyRo!\n");
+
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn supports_top_level_statements_semicolons_and_helper_defs() {
+    let src = "\
+def double(n: int) -> int:
+    return n * 2;
+
+x: int = 21; y: int = double(x);
+print(y);
+";
+    let file = temp_oxp_file("top_level_helpers.py", src);
+    let out = run_pyro(&[file.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "top-level helpers failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn rejects_mixed_top_level_statements_with_explicit_main() {
+    let src = "print(\"top\")\n\ndef main():\n    print(\"main\")\n";
+    let file = temp_oxp_file("mixed_main.py", src);
+    let out = run_pyro(&["check", file.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "expected PAR011 failure");
+    assert!(
+        stderr.contains("PAR011"),
+        "expected PAR011 diagnostic, got:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn rejects_top_level_class_with_par004_guidance() {
+    let src = "class Foo:\n    pass\n";
+    let file = temp_oxp_file("class_reject.py", src);
+    let out = run_pyro(&["check", file.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "expected PAR004 failure");
+    assert!(
+        stderr.contains("PAR004") && stderr.contains("pyro-interp"),
+        "expected PAR004 with pyro-interp guidance, got:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn unknown_non_py_command_still_fails() {
+    let out = run_pyro(&["buid"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unknown command 'buid'"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -24,8 +24,11 @@ fn main() -> ExitCode {
         "run" => run_compile(CommandMode::Run, &args[1..]),
         "check" => run_compile(CommandMode::Check, &args[1..]),
         "version" | "--version" | "-V" => {
-            println!("pyro 0.1.0 (stage-1, rustc edition 2024)");
+            println!("pyro {} (stage-1, rustc edition 2024)", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
+        }
+        _ if sub.ends_with(".py") || std::path::Path::new(sub).is_dir() => {
+            run_compile(CommandMode::Run, &args)
         }
         _ => {
             eprintln!("error: unknown command '{sub}'");
@@ -143,9 +146,10 @@ fn run_compile(mode: CommandMode, args: &[String]) -> ExitCode {
 }
 
 fn print_usage() {
-    println!("pyro 0.1.0 - Pyro (.py) Static Native Compiler");
+    println!("pyro {} - Pyro (.py) Static Native Compiler", env!("CARGO_PKG_VERSION"));
     println!();
     println!("USAGE:");
+    println!("  pyro <entry.py|project_dir> [-- <args>...]");
     println!("  pyro build <entry.py|project_dir> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [--cache] [--compat]");
     println!("  pyro run   <entry.py|project_dir> [-o <out>] [--emit-rs] [--keep-rs] [--debug] [--cache] [--compat] [-- <args>...]");
     println!("  pyro check <entry.py|project_dir> [--emit-rs] [--keep-rs] [--compat]");

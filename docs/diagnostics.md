@@ -9,13 +9,18 @@
 - **Cause:** A top-level `if` statement is not `if __name__ == "__main__":`, or the guard body contains statements other than `main()` or `pass` (for example `x = 1`, `print(1)`, or `helper()`).
 - **Fix:** Move imperative startup logic into `def main():` and keep the guard body to `main()` or `pass`.
 
+### `PAR011` - Mixed Top-Level Statements and Explicit `def main():`
+
+- **Cause:** A file contains both bare top-level statements and an explicit `def main():` declaration.
+- **Fix:** Move the top-level statements inside `def main():`, or remove `def main():` for a top-level script.
+
 ## Resolver Diagnostics
 
 ### `RES001` - Forbidden Dynamic Builtin
 
 - **Cause:** Use of `eval`, `exec`, `getattr`, `setattr`, `delattr`, `globals`, or `locals`, including inside `const` expressions or f-strings.
 - **Deduplication:** Resolver diagnostics are deduplicated by `(code, span, message)`, so a direct call such as `eval(arg)` emits a single `RES001` entry rather than duplicating across `Expr::Call` and its child `Expr::Ident` callee.
-- **Fix:** Replace dynamic evaluation/reflection with static control flow and typed lookups. If dynamic execution is required, run the script with `pyro` or `python3`.
+- **Fix:** Replace dynamic evaluation/reflection with static control flow and typed lookups. If dynamic execution is required, run the script with `pyro-interp` or `python3`.
 
 ### `RES002` - Module Not Found
 
@@ -40,7 +45,7 @@
 ### `RES011` - Forbidden Dynamic Helper or Monkey-Patching
 
 - **Cause:** A call to `__import__`, `vars`, `dir`, `compile`, or `breakpoint`, or assigning an attribute onto an imported module or declared type (for example `helper.foo = 1`).
-- **Fix:** Remove runtime reflection or dynamic attribute mutation. For dynamic Python behavior, run with `pyro` or `python3`.
+- **Fix:** Remove runtime reflection or dynamic attribute mutation. For dynamic Python behavior, run with `pyro-interp` or `python3`.
 
 ### `RES012` - Missing Parameter Type Annotation
 
