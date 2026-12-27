@@ -6,10 +6,10 @@
 //! C-ABI helpers (integer math plus opaque `list[int]`, `dict[int, int]`, and
 //! `dict[str, int]`) while keeping `oxpyc` and `oxpy-rt` strictly zero-dependency.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, Signature, Type, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -22,6 +22,7 @@ use oxpy_rt::{
     oxpy_rt_str_dict_new, oxpy_rt_str_dict_set, str_dict_into_map,
 };
 use oxpyc::ast::{AssignOp, BinaryOp, Expr, FnDef, Item, Stmt, TypeExpr, UnaryOp};
+use oxpyc::resolver::BUILTIN_PY_MATH;
 use oxpyc::{
     BackendKind, CACHE_FORMAT_VERSION, SourceKind, SourceMap, VERIFIER_CONTRACT_VERSION,
     toolchain_fingerprint_with_backend, toolchain_fingerprint_with_source_kind, verify_program,
@@ -54,40 +55,100 @@ pub fn stage2_cache_fingerprint(source_kind: SourceKind, target_isa: Option<&str
     )
 }
 
+// Exact i64 representable range in f64 is [-2^63, 2^63).
+const I64_MIN_F64: f64 = -9223372036854775808.0_f64;
+const I64_UPPER_EXCL_F64: f64 = 9223372036854775808.0_f64;
+
+fn checked_float_round_i64(func_name: &str, x: f64, rounded: f64) -> i64 {
+    if x.is_nan() {
+        panic!("ValueError: cannot convert float NaN to integer");
+    }
+    if x.is_infinite() {
+        panic!("OverflowError: cannot convert float infinity to integer");
+    }
+    if !(rounded >= I64_MIN_F64 && rounded < I64_UPPER_EXCL_F64) {
+        panic!("OverflowError: math.{func_name} result out of i64 range");
+    }
+    rounded as i64
+}
+
+extern "C" fn oxpy_cl_math_floor(x: f64) -> i64 {
+    checked_float_round_i64("floor", x, x.floor())
+}
+
+extern "C" fn oxpy_cl_math_ceil(x: f64) -> i64 {
+    checked_float_round_i64("ceil", x, x.ceil())
+}
+
+extern "C" fn oxpy_cl_math_trunc(x: f64) -> i64 {
+    checked_float_round_i64("trunc", x, x.trunc())
+}
+
+extern "C" fn oxpy_cl_math_sqrt(x: f64) -> f64 {
+    if x < 0.0_f64 {
+        panic!("ValueError: expected a nonnegative input, got {x}");
+    }
+    x.sqrt()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RetKind {
     Int,
+    Float,
     List,
     StrDict,
+}
+
+#[derive(Debug, Default)]
+struct MathImports {
+    modules: HashSet<String>,
+    funcs: HashMap<String, String>,
 }
 
 /// Owns a finalized Cranelift JIT module and exposes compiled functions.
 pub struct CompiledJitModule {
     module: JITModule,
-    functions: HashMap<String, (FuncId, usize, RetKind)>,
+    functions: HashMap<String, (FuncId, Vec<VarKind>, RetKind)>,
 }
 
 impl CompiledJitModule {
-    /// Invokes a compiled function returning `int`/`i64` with 0 to 2 arguments.
-    pub fn call_i64(&self, name: &str, args: &[i64]) -> Result<i64, String> {
-        let &(func_id, arity, ret_kind) = self
+    fn check_sig(
+        &self,
+        name: &str,
+        expected_param: VarKind,
+        expected_ret: RetKind,
+        argc: usize,
+    ) -> Result<FuncId, String> {
+        let (func_id, param_kinds, ret_kind) = self
             .functions
             .get(name)
             .ok_or_else(|| format!("compiled function '{name}' not found"))?;
-        if ret_kind != RetKind::Int {
-            return Err(format!("function '{name}' does not return `int`/`i64`"));
-        }
-        if args.len() != arity {
+        if *ret_kind != expected_ret {
             return Err(format!(
-                "function '{name}' expects {arity} argument(s), got {}",
-                args.len()
+                "function '{name}' return type mismatch (expected {expected_ret:?}, got {ret_kind:?})"
             ));
         }
+        if param_kinds.len() != argc {
+            return Err(format!(
+                "function '{name}' expects {} argument(s), got {argc}",
+                param_kinds.len()
+            ));
+        }
+        if !param_kinds.iter().all(|&k| k == expected_param) {
+            return Err(format!(
+                "function '{name}' parameter type mismatch (expected {expected_param:?}, got {param_kinds:?})"
+            ));
+        }
+        Ok(*func_id)
+    }
+
+    /// Invokes a compiled function taking 0..=2 `int`/`i64` args and returning `int`/`i64`.
+    pub fn call_i64(&self, name: &str, args: &[i64]) -> Result<i64, String> {
+        let func_id = self.check_sig(name, VarKind::Int, RetKind::Int, args.len())?;
         let code_ptr = self.module.get_finalized_function(func_id);
-        // SAFETY: `compile_i64_slice` declares every `RetKind::Int` function with the host
-        // C ABI, `arity` `I64` parameters, and one `I64` return value.
+        // SAFETY: `check_sig` verified `arity` `I64` parameters and one `I64` return value.
         let result = unsafe {
-            match arity {
+            match args.len() {
                 0 => {
                     let f: extern "C" fn() -> i64 = std::mem::transmute(code_ptr);
                     f()
@@ -106,26 +167,88 @@ impl CompiledJitModule {
         Ok(result)
     }
 
+    /// Invokes a compiled function taking 0..=2 `float`/`f64` args and returning `float`/`f64`.
+    pub fn call_f64(&self, name: &str, args: &[f64]) -> Result<f64, String> {
+        let func_id = self.check_sig(name, VarKind::Float, RetKind::Float, args.len())?;
+        let code_ptr = self.module.get_finalized_function(func_id);
+        // SAFETY: `check_sig` verified `arity` `F64` parameters and one `F64` return value.
+        let result = unsafe {
+            match args.len() {
+                0 => {
+                    let f: extern "C" fn() -> f64 = std::mem::transmute(code_ptr);
+                    f()
+                }
+                1 => {
+                    let f: extern "C" fn(f64) -> f64 = std::mem::transmute(code_ptr);
+                    f(args[0])
+                }
+                2 => {
+                    let f: extern "C" fn(f64, f64) -> f64 = std::mem::transmute(code_ptr);
+                    f(args[0], args[1])
+                }
+                other => return Err(format!("unsupported JIT arity {other} (supports 0..=2)")),
+            }
+        };
+        Ok(result)
+    }
+
+    /// Invokes a compiled function taking 0..=2 `float`/`f64` args and returning `int`/`i64`.
+    pub fn call_f64_to_i64(&self, name: &str, args: &[f64]) -> Result<i64, String> {
+        let func_id = self.check_sig(name, VarKind::Float, RetKind::Int, args.len())?;
+        let code_ptr = self.module.get_finalized_function(func_id);
+        // SAFETY: `check_sig` verified `arity` `F64` parameters and one `I64` return value.
+        let result = unsafe {
+            match args.len() {
+                0 => {
+                    let f: extern "C" fn() -> i64 = std::mem::transmute(code_ptr);
+                    f()
+                }
+                1 => {
+                    let f: extern "C" fn(f64) -> i64 = std::mem::transmute(code_ptr);
+                    f(args[0])
+                }
+                2 => {
+                    let f: extern "C" fn(f64, f64) -> i64 = std::mem::transmute(code_ptr);
+                    f(args[0], args[1])
+                }
+                other => return Err(format!("unsupported JIT arity {other} (supports 0..=2)")),
+            }
+        };
+        Ok(result)
+    }
+
+    /// Invokes a compiled function taking 0..=2 `int`/`i64` args and returning `float`/`f64`.
+    pub fn call_i64_to_f64(&self, name: &str, args: &[i64]) -> Result<f64, String> {
+        let func_id = self.check_sig(name, VarKind::Int, RetKind::Float, args.len())?;
+        let code_ptr = self.module.get_finalized_function(func_id);
+        // SAFETY: `check_sig` verified `arity` `I64` parameters and one `F64` return value.
+        let result = unsafe {
+            match args.len() {
+                0 => {
+                    let f: extern "C" fn() -> f64 = std::mem::transmute(code_ptr);
+                    f()
+                }
+                1 => {
+                    let f: extern "C" fn(i64) -> f64 = std::mem::transmute(code_ptr);
+                    f(args[0])
+                }
+                2 => {
+                    let f: extern "C" fn(i64, i64) -> f64 = std::mem::transmute(code_ptr);
+                    f(args[0], args[1])
+                }
+                other => return Err(format!("unsupported JIT arity {other} (supports 0..=2)")),
+            }
+        };
+        Ok(result)
+    }
+
     /// Invokes a compiled function returning an owned `list[int]`, consuming the handle safely.
     pub fn call_i64_list(&self, name: &str, args: &[i64]) -> Result<Vec<i64>, String> {
-        let &(func_id, arity, ret_kind) = self
-            .functions
-            .get(name)
-            .ok_or_else(|| format!("compiled function '{name}' not found"))?;
-        if ret_kind != RetKind::List {
-            return Err(format!("function '{name}' does not return `list[int]`"));
-        }
-        if args.len() != arity {
-            return Err(format!(
-                "function '{name}' expects {arity} argument(s), got {}",
-                args.len()
-            ));
-        }
+        let func_id = self.check_sig(name, VarKind::Int, RetKind::List, args.len())?;
         let code_ptr = self.module.get_finalized_function(func_id);
-        // SAFETY: `compile_i64_slice` declares every `RetKind::List` function returning an
-        // owned `*mut OxpyListI64` that is not freed on exit (ownership transfers here).
+        // SAFETY: `check_sig` verified `arity` `I64` parameters and an owned `*mut OxpyListI64` return.
         let raw = unsafe {
-            match arity {
+            match args.len() {
                 0 => {
                     let f: extern "C" fn() -> *mut OxpyListI64 = std::mem::transmute(code_ptr);
                     f()
@@ -147,24 +270,11 @@ impl CompiledJitModule {
 
     /// Invokes a compiled function returning an owned `dict[str, int]`, consuming the handle safely.
     pub fn call_str_dict(&self, name: &str, args: &[i64]) -> Result<HashMap<String, i64>, String> {
-        let &(func_id, arity, ret_kind) = self
-            .functions
-            .get(name)
-            .ok_or_else(|| format!("compiled function '{name}' not found"))?;
-        if ret_kind != RetKind::StrDict {
-            return Err(format!("function '{name}' does not return `dict[str, int]`"));
-        }
-        if args.len() != arity {
-            return Err(format!(
-                "function '{name}' expects {arity} argument(s), got {}",
-                args.len()
-            ));
-        }
+        let func_id = self.check_sig(name, VarKind::Int, RetKind::StrDict, args.len())?;
         let code_ptr = self.module.get_finalized_function(func_id);
-        // SAFETY: `compile_i64_slice` declares every `RetKind::StrDict` function returning an
-        // owned `*mut OxpyStrDictI64` that is not freed on exit (ownership transfers here).
+        // SAFETY: `check_sig` verified `arity` `I64` parameters and an owned `*mut OxpyStrDictI64` return.
         let raw = unsafe {
-            match arity {
+            match args.len() {
                 0 => {
                     let f: extern "C" fn() -> *mut OxpyStrDictI64 = std::mem::transmute(code_ptr);
                     f()
@@ -189,6 +299,10 @@ impl CompiledJitModule {
 struct RtIds {
     floor_div: FuncId,
     mod_i64: FuncId,
+    math_floor: FuncId,
+    math_ceil: FuncId,
+    math_trunc: FuncId,
+    math_sqrt: FuncId,
     list_new: FuncId,
     list_push: FuncId,
     list_get: FuncId,
@@ -210,6 +324,10 @@ struct RtIds {
 struct RtRefs {
     floor_div: FuncRef,
     mod_i64: FuncRef,
+    math_floor: FuncRef,
+    math_ceil: FuncRef,
+    math_trunc: FuncRef,
+    math_sqrt: FuncRef,
     list_new: FuncRef,
     list_push: FuncRef,
     list_get: FuncRef,
@@ -233,6 +351,10 @@ impl RtIds {
         RtRefs {
             floor_div: module.declare_func_in_func(self.floor_div, func),
             mod_i64: module.declare_func_in_func(self.mod_i64, func),
+            math_floor: module.declare_func_in_func(self.math_floor, func),
+            math_ceil: module.declare_func_in_func(self.math_ceil, func),
+            math_trunc: module.declare_func_in_func(self.math_trunc, func),
+            math_sqrt: module.declare_func_in_func(self.math_sqrt, func),
             list_new: module.declare_func_in_func(self.list_new, func),
             list_push: module.declare_func_in_func(self.list_push, func),
             list_get: module.declare_func_in_func(self.list_get, func),
@@ -272,18 +394,18 @@ fn declare_fn(
 }
 
 /// Resolves, verifies via `oxpyc::verify_program`, and JIT-compiles functions in the
-/// Cranelift slice-0/1/2 subset:
-/// - Functions taking 0..=2 `int`/`i64` parameters and returning `int`/`i64` or `list[int]`.
-/// - `i64` and `bool` literals, locals, `=`, `+=`, `-=`, `*=`, `/=`, `%=`.
-/// - `+`, `-`, `*`, `//`, `%`, comparisons, `and`/`or`/`not`.
+/// Cranelift slice-0/1/2/8 subset:
+/// - Functions taking 0..=2 `int`/`i64` or `float`/`f64` parameters and returning `int`/`i64`,
+///   `float`/`f64`, `list[int]`, or `dict[str, int]`.
+/// - `i64`, `f64`, and `bool` literals, locals, `=`, `+=`, `-=`, `*=`, `/=`, `%=`.
+/// - `+`, `-`, `*`, `/` (`f64` IEEE div, `i64` floor div), `//`, `%`, comparisons, `and`/`or`/`not`.
 /// - `if`/`elif`/`else`, nested `while` loops with `break`/`continue`, conditional expressions, `return`, `pass`.
 /// - Local opaque `list[int]`, `dict[int, int]`, and `dict[str, int]` (string literal keys),
-///   with ownership transfer on returned `list[int]`, free-before-overwrite on reassignment,
+///   with ownership transfer on returned containers, free-before-overwrite on reassignment,
 ///   and explicit rejection of container aliasing.
-///
-/// Slice-6 math shim audit: `float`/`f64`, `import math`, `math.{floor,ceil,trunc,sqrt,fabs}`,
-/// and `min`/`max` are not lowered yet and are rejected loudly before codegen rather than
-/// falling back to unguarded casts.
+/// - Static `math` shim (`import math [as m]` and `from math import floor, ceil, trunc, sqrt, fabs`)
+///   plus 2-arg `min`/`max`, matching the Slice 6 NaN, +/-inf, `[-2^63, 2^63)`, and negative-sqrt
+///   guard contract without modifying `oxpy-rt` (`RUNTIME_ABI_VERSION = 3`).
 pub fn compile_i64_slice(path: &Path, source: &str) -> Result<CompiledJitModule, String> {
     let _source_kind = SourceKind::from_path(path)?;
     let mut source_map = SourceMap::new();
@@ -308,6 +430,10 @@ pub fn compile_i64_slice(path: &Path, source: &str) -> Result<CompiledJitModule,
         .map_err(|e| format!("failed to initialize Cranelift JITBuilder: {e}"))?;
     builder.symbol("oxpy_rt_floor_div_i64", oxpy_rt_floor_div_i64 as *const u8);
     builder.symbol("oxpy_rt_mod_i64", oxpy_rt_mod_i64 as *const u8);
+    builder.symbol("oxpy_cl_math_floor", oxpy_cl_math_floor as *const u8);
+    builder.symbol("oxpy_cl_math_ceil", oxpy_cl_math_ceil as *const u8);
+    builder.symbol("oxpy_cl_math_trunc", oxpy_cl_math_trunc as *const u8);
+    builder.symbol("oxpy_cl_math_sqrt", oxpy_cl_math_sqrt as *const u8);
     builder.symbol("oxpy_rt_list_new", oxpy_rt_list_new as *const u8);
     builder.symbol("oxpy_rt_list_push", oxpy_rt_list_push as *const u8);
     builder.symbol("oxpy_rt_list_get", oxpy_rt_list_get as *const u8);
@@ -330,6 +456,10 @@ pub fn compile_i64_slice(path: &Path, source: &str) -> Result<CompiledJitModule,
     let rt_ids = RtIds {
         floor_div: declare_fn(&mut module, "oxpy_rt_floor_div_i64", &[types::I64, types::I64], Some(types::I64))?,
         mod_i64: declare_fn(&mut module, "oxpy_rt_mod_i64", &[types::I64, types::I64], Some(types::I64))?,
+        math_floor: declare_fn(&mut module, "oxpy_cl_math_floor", &[types::F64], Some(types::I64))?,
+        math_ceil: declare_fn(&mut module, "oxpy_cl_math_ceil", &[types::F64], Some(types::I64))?,
+        math_trunc: declare_fn(&mut module, "oxpy_cl_math_trunc", &[types::F64], Some(types::I64))?,
+        math_sqrt: declare_fn(&mut module, "oxpy_cl_math_sqrt", &[types::F64], Some(types::F64))?,
         list_new: declare_fn(&mut module, "oxpy_rt_list_new", &[], Some(ptr_ty))?,
         list_push: declare_fn(&mut module, "oxpy_rt_list_push", &[ptr_ty, types::I64], None)?,
         list_get: declare_fn(&mut module, "oxpy_rt_list_get", &[ptr_ty, types::I64], Some(types::I64))?,
@@ -351,14 +481,47 @@ pub fn compile_i64_slice(path: &Path, source: &str) -> Result<CompiledJitModule,
     let mut ctx = module.make_context();
     let mut fn_ctx = FunctionBuilderContext::new();
     let mut functions = HashMap::new();
+    let mut math_imports = MathImports::default();
 
     for item in &ir.root_module.items {
-        let Item::Function(f) = item else {
-            return Err("Cranelift slice supports only top-level `def` items".into());
-        };
-        let (func_id, ret_kind) =
-            lower_function(&mut module, &mut ctx, &mut fn_ctx, f, &rt_ids, ptr_ty)?;
-        functions.insert(f.name.clone(), (func_id, f.params.len(), ret_kind));
+        match item {
+            Item::Import(imp) => {
+                if imp.relative_level != 0 || imp.module != ["math"] {
+                    return Err(format!(
+                        "Cranelift slice supports only top-level `def` and static `math` imports (got '{}')",
+                        imp.module.join(".")
+                    ));
+                }
+                if let Some(names) = &imp.names {
+                    for n in names {
+                        if !BUILTIN_PY_MATH.contains(&n.name.as_str()) {
+                            return Err(format!(
+                                "RES002: unsupported symbol '{}' in static 'math' shim",
+                                n.name
+                            ));
+                        }
+                        let local = n.alias.as_deref().unwrap_or(n.name.as_str());
+                        math_imports
+                            .funcs
+                            .insert(local.to_string(), n.name.clone());
+                    }
+                } else {
+                    let local = imp.alias.as_deref().unwrap_or("math");
+                    math_imports.modules.insert(local.to_string());
+                }
+            }
+            Item::Function(f) => {
+                let (func_id, param_kinds, ret_kind) =
+                    lower_function(&mut module, &mut ctx, &mut fn_ctx, f, &rt_ids, ptr_ty, &math_imports)?;
+                functions.insert(f.name.clone(), (func_id, param_kinds, ret_kind));
+            }
+            _ => {
+                return Err(
+                    "Cranelift slice supports only top-level `def` and static `math` imports"
+                        .into(),
+                );
+            }
+        }
     }
 
     module
@@ -371,9 +534,24 @@ pub fn compile_i64_slice(path: &Path, source: &str) -> Result<CompiledJitModule,
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VarKind {
     Int,
+    Float,
     List,
     Dict,
     StrDict,
+}
+
+impl VarKind {
+    fn is_container(self) -> bool {
+        matches!(self, Self::List | Self::Dict | Self::StrDict)
+    }
+
+    fn cl_type(self, ptr_ty: Type) -> Type {
+        match self {
+            Self::Int => types::I64,
+            Self::Float => types::F64,
+            Self::List | Self::Dict | Self::StrDict => ptr_ty,
+        }
+    }
 }
 
 fn is_i64_type(ty: &TypeExpr) -> bool {
@@ -381,6 +559,14 @@ fn is_i64_type(ty: &TypeExpr) -> bool {
         ty,
         TypeExpr::Named { path, args, .. }
             if args.is_empty() && path.last().is_some_and(|n| n == "int" || n == "i64")
+    )
+}
+
+fn is_f64_type(ty: &TypeExpr) -> bool {
+    matches!(
+        ty,
+        TypeExpr::Named { path, args, .. }
+            if args.is_empty() && path.last().is_some_and(|n| n == "float" || n == "f64")
     )
 }
 
@@ -430,6 +616,16 @@ fn container_kind_from_type(ty: &TypeExpr) -> Option<VarKind> {
     }
 }
 
+fn var_kind_from_type(ty: &TypeExpr) -> Option<VarKind> {
+    if is_f64_type(ty) {
+        return Some(VarKind::Float);
+    }
+    if is_i64_type(ty) {
+        return Some(VarKind::Int);
+    }
+    container_kind_from_type(ty)
+}
+
 fn lower_function(
     module: &mut JITModule,
     ctx: &mut cranelift_codegen::Context,
@@ -437,7 +633,8 @@ fn lower_function(
     f: &FnDef,
     rt_ids: &RtIds,
     ptr_ty: Type,
-) -> Result<(FuncId, RetKind), String> {
+    math_imports: &MathImports,
+) -> Result<(FuncId, Vec<VarKind>, RetKind), String> {
     if f.params.len() > 2 {
         return Err(format!(
             "function '{}' has {} parameters (supports 0..=2)",
@@ -445,32 +642,45 @@ fn lower_function(
             f.params.len()
         ));
     }
+    let mut param_kinds = Vec::with_capacity(f.params.len());
     for p in &f.params {
-        if !p.ty.as_ref().is_some_and(is_i64_type) {
+        let Some(ty) = p.ty.as_ref() else {
             return Err(format!(
-                "parameter '{}' in '{}' must be typed `int` or `i64`",
+                "parameter '{}' in '{}' must be typed `int`, `i64`, `float`, or `f64`",
+                p.name, f.name
+            ));
+        };
+        if is_i64_type(ty) {
+            param_kinds.push(VarKind::Int);
+        } else if is_f64_type(ty) {
+            param_kinds.push(VarKind::Float);
+        } else {
+            return Err(format!(
+                "parameter '{}' in '{}' must be typed `int`, `i64`, `float`, or `f64`",
                 p.name, f.name
             ));
         }
     }
     let ret_kind = match &f.ret_type {
         Some(ty) if is_i64_type(ty) => RetKind::Int,
+        Some(ty) if is_f64_type(ty) => RetKind::Float,
         Some(ty) if is_list_i64_type(ty) => RetKind::List,
         Some(ty) if is_str_dict_i64_type(ty) => RetKind::StrDict,
         _ => {
             return Err(format!(
-                "function '{}' must declare return type `int`, `i64`, `list[int]`, or `dict[str, int]`",
+                "function '{}' must declare return type `int`, `i64`, `float`, `f64`, `list[int]`, or `dict[str, int]`",
                 f.name
             ));
         }
     };
 
     let mut sig: Signature = module.make_signature();
-    for _ in &f.params {
-        sig.params.push(AbiParam::new(types::I64));
+    for &pk in &param_kinds {
+        sig.params.push(AbiParam::new(pk.cl_type(ptr_ty)));
     }
     sig.returns.push(AbiParam::new(match ret_kind {
         RetKind::Int => types::I64,
+        RetKind::Float => types::F64,
         RetKind::List | RetKind::StrDict => ptr_ty,
     }));
 
@@ -498,25 +708,25 @@ fn lower_function(
             ret_kind,
             rt,
             ptr_ty,
+            math_imports,
         };
 
         for (i, p) in f.params.iter().enumerate() {
             let val = lowerer.fb.block_params(entry)[i];
-            let var = lowerer.define_var(&p.name, types::I64, VarKind::Int);
+            let pk = param_kinds[i];
+            let var = lowerer.define_var(&p.name, pk.cl_type(ptr_ty), pk);
             lowerer.fb.def_var(var, val);
         }
 
         let terminated = lowerer.lower_block(&f.body)?;
         if !terminated {
             lowerer.emit_frees_except(None);
-            let zero = lowerer.fb.ins().iconst(
-                match ret_kind {
-                    RetKind::Int => types::I64,
-                    RetKind::List | RetKind::StrDict => ptr_ty,
-                },
-                0,
-            );
-            lowerer.fb.ins().return_(&[zero]);
+            let default_val = match ret_kind {
+                RetKind::Int => lowerer.fb.ins().iconst(types::I64, 0),
+                RetKind::Float => lowerer.fb.ins().f64const(0.0_f64),
+                RetKind::List | RetKind::StrDict => lowerer.fb.ins().iconst(ptr_ty, 0),
+            };
+            lowerer.fb.ins().return_(&[default_val]);
         }
         lowerer.fb.finalize(lowerer.module.isa().frontend_config());
     }
@@ -525,7 +735,7 @@ fn lower_function(
         .define_function(func_id, ctx)
         .map_err(|e| format!("failed to compile '{}': {e}", f.name))?;
     module.clear_context(ctx);
-    Ok((func_id, ret_kind))
+    Ok((func_id, param_kinds, ret_kind))
 }
 
 struct FnLowerer<'a> {
@@ -538,6 +748,7 @@ struct FnLowerer<'a> {
     ret_kind: RetKind,
     rt: RtRefs,
     ptr_ty: Type,
+    math_imports: &'a MathImports,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -553,14 +764,14 @@ impl<'a> FnLowerer<'a> {
             VarKind::StrDict => {
                 self.fb.ins().call(self.rt.str_dict_free, &[ptr]);
             }
-            VarKind::Int => {}
+            VarKind::Int | VarKind::Float => {}
         }
     }
 
     fn define_var(&mut self, name: &str, ty: Type, kind: VarKind) -> Variable {
         if let Some(&existing) = self.vars.get(name) {
             if let Some(old_kind) = self.var_kinds.get(name).copied()
-                && old_kind != VarKind::Int
+                && old_kind.is_container()
                 && old_kind == kind
             {
                 self.free_var(existing, old_kind);
@@ -570,7 +781,7 @@ impl<'a> FnLowerer<'a> {
         let var = self.fb.declare_var(ty);
         self.vars.insert(name.to_string(), var);
         self.var_kinds.insert(name.to_string(), kind);
-        if kind != VarKind::Int {
+        if kind.is_container() {
             self.owned_containers.push((var, kind));
         }
         var
@@ -613,6 +824,7 @@ impl<'a> FnLowerer<'a> {
 
     fn infer_value_kind(&self, expr: &Expr) -> VarKind {
         match expr {
+            Expr::Float(_, _) => VarKind::Float,
             Expr::List { .. } => VarKind::List,
             Expr::Dict { entries, .. } => {
                 if entries.first().is_some_and(|(k, _)| matches!(k, Expr::Str(_, _))) {
@@ -622,6 +834,69 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             Expr::Ident(n, _) => self.var_kinds.get(n).copied().unwrap_or(VarKind::Int),
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+                ..
+            } => self.infer_value_kind(inner),
+            Expr::Binary {
+                left, op, right, ..
+            } => match op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+                    if self.infer_value_kind(left) == VarKind::Float
+                        || self.infer_value_kind(right) == VarKind::Float
+                    {
+                        VarKind::Float
+                    } else {
+                        VarKind::Int
+                    }
+                }
+                _ => VarKind::Int,
+            },
+            Expr::MethodCall {
+                receiver, method, ..
+            } => {
+                if let Expr::Ident(name, _) = receiver.as_ref()
+                    && self.math_imports.modules.contains(name)
+                    && matches!(method.as_str(), "sqrt" | "fabs")
+                {
+                    return VarKind::Float;
+                }
+                VarKind::Int
+            }
+            Expr::Call { callee, args, .. } => {
+                if let Expr::Ident(name, _) = callee.as_ref() {
+                    if name == "float" {
+                        return VarKind::Float;
+                    }
+                    if let Some(canonical) = self.math_imports.funcs.get(name)
+                        && matches!(canonical.as_str(), "sqrt" | "fabs")
+                    {
+                        return VarKind::Float;
+                    }
+                    if matches!(name.as_str(), "min" | "max")
+                        && args.len() == 2
+                        && (self.infer_value_kind(&args[0].value) == VarKind::Float
+                            || self.infer_value_kind(&args[1].value) == VarKind::Float)
+                    {
+                        return VarKind::Float;
+                    }
+                }
+                VarKind::Int
+            }
+            Expr::IfExpr {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                if self.infer_value_kind(then_expr) == VarKind::Float
+                    || self.infer_value_kind(else_expr) == VarKind::Float
+                {
+                    VarKind::Float
+                } else {
+                    VarKind::Int
+                }
+            }
             _ => VarKind::Int,
         }
     }
@@ -630,7 +905,7 @@ impl<'a> FnLowerer<'a> {
         if let Expr::Ident(src_name, _) = expr
             && src_name != target_name
             && let Some(kind) = self.var_kinds.get(src_name).copied()
-            && kind != VarKind::Int
+            && kind.is_container()
         {
             return Err(format!(
                 "aliasing container '{src_name}' into '{target_name}' is rejected in slice-2 to prevent double-free"
@@ -639,7 +914,32 @@ impl<'a> FnLowerer<'a> {
         Ok(())
     }
 
+    fn widen_to_f64(&mut self, val: Value) -> Result<Value, String> {
+        match self.fb.func.dfg.value_type(val) {
+            types::F64 => Ok(val),
+            types::I64 => Ok(self.fb.ins().fcvt_from_sint(types::F64, val)),
+            other => Err(format!("cannot convert {other} to f64")),
+        }
+    }
+
     fn apply_assign_op(&mut self, op: AssignOp, cur: Value, rhs: Value) -> Result<Value, String> {
+        let is_float = self.fb.func.dfg.value_type(cur) == types::F64
+            || self.fb.func.dfg.value_type(rhs) == types::F64;
+        if is_float {
+            let l = self.widen_to_f64(cur)?;
+            let r = self.widen_to_f64(rhs)?;
+            let val = match op {
+                AssignOp::Assign => r,
+                AssignOp::AddAssign => self.fb.ins().fadd(l, r),
+                AssignOp::SubAssign => self.fb.ins().fsub(l, r),
+                AssignOp::MulAssign => self.fb.ins().fmul(l, r),
+                AssignOp::DivAssign => self.fb.ins().fdiv(l, r),
+                AssignOp::ModAssign => {
+                    return Err("`%=` on `f64` is unsupported in Cranelift slice".into());
+                }
+            };
+            return Ok(val);
+        }
         let val = match op {
             AssignOp::Assign => rhs,
             AssignOp::AddAssign => self.fb.ins().iadd(cur, rhs),
@@ -664,15 +964,22 @@ impl<'a> FnLowerer<'a> {
                 self.reject_container_alias(value, name)?;
                 let kind = ty
                     .as_ref()
-                    .and_then(container_kind_from_type)
+                    .and_then(var_kind_from_type)
                     .unwrap_or_else(|| self.infer_value_kind(value));
-                let val = self.lower_expr_with_hint(value, kind)?;
-                let cl_ty = if kind == VarKind::Int {
-                    types::I64
+                let raw_val = self.lower_expr_with_hint(value, kind)?;
+                let val = if kind == VarKind::Float {
+                    self.widen_to_f64(raw_val)?
+                } else if kind == VarKind::Int
+                    && self.fb.func.dfg.value_type(raw_val) != types::I64
+                {
+                    return Err(
+                        "cannot assign non-`int` expression to `int` variable without `int(...)`"
+                            .into(),
+                    );
                 } else {
-                    self.ptr_ty
+                    raw_val
                 };
-                let var = self.define_var(name, cl_ty, kind);
+                let var = self.define_var(name, kind.cl_type(self.ptr_ty), kind);
                 self.fb.def_var(var, val);
                 Ok(false)
             }
@@ -686,19 +993,26 @@ impl<'a> FnLowerer<'a> {
                         .get(name)
                         .copied()
                         .unwrap_or_else(|| self.infer_value_kind(value));
-                    let rhs = self.lower_expr_with_hint(value, kind)?;
+                    let raw_rhs = self.lower_expr_with_hint(value, kind)?;
+                    let rhs = if kind == VarKind::Float {
+                        self.widen_to_f64(raw_rhs)?
+                    } else if kind == VarKind::Int
+                        && self.fb.func.dfg.value_type(raw_rhs) != types::I64
+                    {
+                        return Err(
+                            "cannot assign non-`int` expression to `int` variable without `int(...)`"
+                                .into(),
+                        );
+                    } else {
+                        raw_rhs
+                    };
                     let new_val = if *op == AssignOp::Assign {
                         rhs
                     } else {
                         let cur = self.read_var(name)?;
                         self.apply_assign_op(*op, cur, rhs)?
                     };
-                    let cl_ty = if kind == VarKind::Int {
-                        types::I64
-                    } else {
-                        self.ptr_ty
-                    };
-                    let var = self.define_var(name, cl_ty, kind);
+                    let var = self.define_var(name, kind.cl_type(self.ptr_ty), kind);
                     self.fb.def_var(var, new_val);
                     Ok(false)
                 }
@@ -753,8 +1067,8 @@ impl<'a> FnLowerer<'a> {
                                 .ins()
                                 .call(self.rt.str_dict_set, &[ptr, kptr, klen, val]);
                         }
-                        VarKind::Int => {
-                            return Err(format!("cannot subscript scalar int variable '{name}'"));
+                        VarKind::Int | VarKind::Float => {
+                            return Err(format!("cannot subscript scalar variable '{name}'"));
                         }
                     }
                     Ok(false)
@@ -837,8 +1151,25 @@ impl<'a> FnLowerer<'a> {
                     }
                     RetKind::Int => {
                         let val = match value {
-                            Some(v) => self.lower_expr(v)?,
+                            Some(v) => {
+                                let lowered = self.lower_expr(v)?;
+                                if self.fb.func.dfg.value_type(lowered) != types::I64 {
+                                    return Err("`int`-returning function must return an `int` expression".into());
+                                }
+                                lowered
+                            }
                             None => self.fb.ins().iconst(types::I64, 0),
+                        };
+                        self.emit_frees_except(None);
+                        self.fb.ins().return_(&[val]);
+                    }
+                    RetKind::Float => {
+                        let val = match value {
+                            Some(v) => {
+                                let lowered = self.lower_expr(v)?;
+                                self.widen_to_f64(lowered)?
+                            }
+                            None => self.fb.ins().f64const(0.0_f64),
                         };
                         self.emit_frees_except(None);
                         self.fb.ins().return_(&[val]);
@@ -974,8 +1305,42 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn to_bool_i8(&mut self, val: Value) -> Value {
+        if self.fb.func.dfg.value_type(val) == types::F64 {
+            let zero = self.fb.ins().f64const(0.0_f64);
+            return self.fb.ins().fcmp(FloatCC::NotEqual, val, zero);
+        }
         let zero = self.fb.ins().iconst(types::I64, 0);
         self.fb.ins().icmp(IntCC::NotEqual, val, zero)
+    }
+
+    fn lower_math_call(&mut self, func_name: &str, arg_expr: &Expr) -> Result<Value, String> {
+        let raw = self.lower_expr(arg_expr)?;
+        let x = self.widen_to_f64(raw)?;
+        let val = match func_name {
+            "floor" => {
+                let call = self.fb.ins().call(self.rt.math_floor, &[x]);
+                self.fb.inst_results(call)[0]
+            }
+            "ceil" => {
+                let call = self.fb.ins().call(self.rt.math_ceil, &[x]);
+                self.fb.inst_results(call)[0]
+            }
+            "trunc" => {
+                let call = self.fb.ins().call(self.rt.math_trunc, &[x]);
+                self.fb.inst_results(call)[0]
+            }
+            "sqrt" => {
+                let call = self.fb.ins().call(self.rt.math_sqrt, &[x]);
+                self.fb.inst_results(call)[0]
+            }
+            "fabs" => self.fb.ins().fabs(x),
+            other => {
+                return Err(format!(
+                    "RES002: unsupported symbol '{other}' in static 'math' shim"
+                ));
+            }
+        };
+        Ok(val)
     }
 
     fn lower_expr_with_hint(&mut self, expr: &Expr, kind: VarKind) -> Result<Value, String> {
@@ -1007,6 +1372,13 @@ impl<'a> FnLowerer<'a> {
                     .parse()
                     .map_err(|e| format!("invalid integer literal '{raw}': {e}"))?;
                 Ok(self.fb.ins().iconst(types::I64, parsed))
+            }
+            Expr::Float(raw, _) => {
+                let cleaned = raw.replace('_', "");
+                let parsed: f64 = cleaned
+                    .parse()
+                    .map_err(|e| format!("invalid float literal '{raw}': {e}"))?;
+                Ok(self.fb.ins().f64const(parsed))
             }
             Expr::Bool(b, _) => Ok(self.fb.ins().iconst(types::I64, if *b { 1 } else { 0 })),
             Expr::Ident(name, _) => self.read_var(name),
@@ -1058,14 +1430,37 @@ impl<'a> FnLowerer<'a> {
                         let (kptr, klen) = self.intern_str_key(key)?;
                         self.fb.ins().call(self.rt.str_dict_get, &[ptr, kptr, klen])
                     }
-                    VarKind::Int => {
-                        return Err(format!("cannot subscript scalar int variable '{name}'"));
+                    VarKind::Int | VarKind::Float => {
+                        return Err(format!("cannot subscript scalar variable '{name}'"));
                     }
                 };
                 Ok(self.fb.inst_results(call)[0])
             }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if args.len() == 1
+                && args[0].name.is_none()
+                && matches!(receiver.as_ref(), Expr::Ident(n, _) if self.math_imports.modules.contains(n)) =>
+            {
+                self.lower_math_call(method, &args[0].value)
+            }
             Expr::Call { callee, args, .. }
                 if args.len() == 1
+                    && args[0].name.is_none()
+                    && matches!(callee.as_ref(), Expr::Ident(n, _) if self.math_imports.funcs.contains_key(n)) =>
+            {
+                let Expr::Ident(name, _) = callee.as_ref() else {
+                    unreachable!()
+                };
+                let canonical = self.math_imports.funcs[name].clone();
+                self.lower_math_call(&canonical, &args[0].value)
+            }
+            Expr::Call { callee, args, .. }
+                if args.len() == 1
+                    && args[0].name.is_none()
                     && matches!(callee.as_ref(), Expr::Ident(n, _) if n == "len") =>
             {
                 let Expr::Ident(name, _) = &args[0].value else {
@@ -1081,18 +1476,78 @@ impl<'a> FnLowerer<'a> {
                     VarKind::List => self.fb.ins().call(self.rt.list_len, &[ptr]),
                     VarKind::Dict => self.fb.ins().call(self.rt.dict_len, &[ptr]),
                     VarKind::StrDict => self.fb.ins().call(self.rt.str_dict_len, &[ptr]),
-                    VarKind::Int => return Err(format!("len() unsupported on scalar int '{name}'")),
+                    VarKind::Int | VarKind::Float => {
+                        return Err(format!("len() unsupported on scalar '{name}'"));
+                    }
                 };
                 Ok(self.fb.inst_results(call)[0])
             }
+            Expr::Call { callee, args, .. }
+                if args.len() == 1
+                    && args[0].name.is_none()
+                    && matches!(callee.as_ref(), Expr::Ident(n, _) if n == "int" || n == "float") =>
+            {
+                let Expr::Ident(name, _) = callee.as_ref() else {
+                    unreachable!()
+                };
+                let v = self.lower_expr(&args[0].value)?;
+                if name == "float" {
+                    self.widen_to_f64(v)
+                } else if self.fb.func.dfg.value_type(v) == types::F64 {
+                    let call = self.fb.ins().call(self.rt.math_trunc, &[v]);
+                    Ok(self.fb.inst_results(call)[0])
+                } else {
+                    Ok(v)
+                }
+            }
+            Expr::Call { callee, args, .. }
+                if args.len() == 2
+                    && args[0].name.is_none()
+                    && args[1].name.is_none()
+                    && matches!(callee.as_ref(), Expr::Ident(n, _) if n == "min" || n == "max") =>
+            {
+                let Expr::Ident(name, _) = callee.as_ref() else {
+                    unreachable!()
+                };
+                let a = self.lower_expr(&args[0].value)?;
+                let b = self.lower_expr(&args[1].value)?;
+                let is_float = self.fb.func.dfg.value_type(a) == types::F64
+                    || self.fb.func.dfg.value_type(b) == types::F64;
+                if is_float {
+                    let af = self.widen_to_f64(a)?;
+                    let bf = self.widen_to_f64(b)?;
+                    // Match Python semantics: return `a` unless `b < a` (min) or `b > a` (max).
+                    let cc = if name == "min" {
+                        FloatCC::LessThan
+                    } else {
+                        FloatCC::GreaterThan
+                    };
+                    let take_b = self.fb.ins().fcmp(cc, bf, af);
+                    Ok(self.fb.ins().select(take_b, bf, af))
+                } else {
+                    let cc = if name == "min" {
+                        IntCC::SignedLessThan
+                    } else {
+                        IntCC::SignedGreaterThan
+                    };
+                    let take_b = self.fb.ins().icmp(cc, b, a);
+                    Ok(self.fb.ins().select(take_b, b, a))
+                }
+            }
             Expr::Unary { op, expr: inner, .. } => {
                 let v = self.lower_expr(inner)?;
+                let is_float = self.fb.func.dfg.value_type(v) == types::F64;
                 match op {
+                    UnaryOp::Neg if is_float => Ok(self.fb.ins().fneg(v)),
                     UnaryOp::Neg => Ok(self.fb.ins().ineg(v)),
                     UnaryOp::Not => {
-                        let zero = self.fb.ins().iconst(types::I64, 0);
-                        let is_zero = self.fb.ins().icmp(IntCC::Equal, v, zero);
-                        Ok(self.fb.ins().uextend(types::I64, is_zero))
+                        let b = self.to_bool_i8(v);
+                        let one = self.fb.ins().iconst(types::I8, 1);
+                        let inv = self.fb.ins().bxor(b, one);
+                        Ok(self.fb.ins().uextend(types::I64, inv))
+                    }
+                    UnaryOp::BitNot if is_float => {
+                        Err("`~` is unsupported on `f64` in Cranelift slice".into())
                     }
                     UnaryOp::BitNot => Ok(self.fb.ins().bnot(v)),
                 }
@@ -1102,6 +1557,48 @@ impl<'a> FnLowerer<'a> {
             } => {
                 let l = self.lower_expr(left)?;
                 let r = self.lower_expr(right)?;
+                let is_float = self.fb.func.dfg.value_type(l) == types::F64
+                    || self.fb.func.dfg.value_type(r) == types::F64;
+                if is_float && !matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let lf = self.widen_to_f64(l)?;
+                    let rf = self.widen_to_f64(r)?;
+                    let val = match op {
+                        BinaryOp::Add => self.fb.ins().fadd(lf, rf),
+                        BinaryOp::Sub => self.fb.ins().fsub(lf, rf),
+                        BinaryOp::Mul => self.fb.ins().fmul(lf, rf),
+                        BinaryOp::Div => self.fb.ins().fdiv(lf, rf),
+                        BinaryOp::Eq => {
+                            let b = self.fb.ins().fcmp(FloatCC::Equal, lf, rf);
+                            self.fb.ins().uextend(types::I64, b)
+                        }
+                        BinaryOp::NotEq => {
+                            let b = self.fb.ins().fcmp(FloatCC::NotEqual, lf, rf);
+                            self.fb.ins().uextend(types::I64, b)
+                        }
+                        BinaryOp::Lt => {
+                            let b = self.fb.ins().fcmp(FloatCC::LessThan, lf, rf);
+                            self.fb.ins().uextend(types::I64, b)
+                        }
+                        BinaryOp::LtEq => {
+                            let b = self.fb.ins().fcmp(FloatCC::LessThanOrEqual, lf, rf);
+                            self.fb.ins().uextend(types::I64, b)
+                        }
+                        BinaryOp::Gt => {
+                            let b = self.fb.ins().fcmp(FloatCC::GreaterThan, lf, rf);
+                            self.fb.ins().uextend(types::I64, b)
+                        }
+                        BinaryOp::GtEq => {
+                            let b = self.fb.ins().fcmp(FloatCC::GreaterThanOrEqual, lf, rf);
+                            self.fb.ins().uextend(types::I64, b)
+                        }
+                        _ => {
+                            return Err(format!(
+                                "unsupported floating-point operator {op:?} in Cranelift slice"
+                            ));
+                        }
+                    };
+                    return Ok(val);
+                }
                 let val = match op {
                     BinaryOp::Add => self.fb.ins().iadd(l, r),
                     BinaryOp::Sub => self.fb.ins().isub(l, r),
@@ -1169,6 +1666,13 @@ impl<'a> FnLowerer<'a> {
                 let cb = self.to_bool_i8(c);
                 let tv = self.lower_expr(then_expr)?;
                 let ev = self.lower_expr(else_expr)?;
+                if self.fb.func.dfg.value_type(tv) == types::F64
+                    || self.fb.func.dfg.value_type(ev) == types::F64
+                {
+                    let tf = self.widen_to_f64(tv)?;
+                    let ef = self.widen_to_f64(ev)?;
+                    return Ok(self.fb.ins().select(cb, tf, ef));
+                }
                 Ok(self.fb.ins().select(cb, tv, ev))
             }
             _ => Err("unsupported expression in Cranelift slice-2 backend".into()),

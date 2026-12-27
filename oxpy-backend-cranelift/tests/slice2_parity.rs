@@ -145,46 +145,51 @@ def bad(n: int) -> int:
 }
 
 #[test]
-fn cranelift_rejects_math_shim_and_float_inputs_loudly() {
+fn cranelift_rejects_unsupported_math_and_stdlib_loudly() {
     let cases = [
         (
-            "import_math_floor.py",
-            "import math\n\ndef f(x: int) -> int:\n    return math.floor(x)\n",
-            "top-level `def`",
+            "from_math_sin.py",
+            "from math import sin\n\ndef f(x: float) -> float:\n    return sin(x)\n",
+            "RES002",
         ),
         (
-            "from_math_sqrt.py",
-            "from math import sqrt\n\ndef f(x: int) -> int:\n    return int(sqrt(x))\n",
-            "top-level `def`",
+            "import_os.py",
+            "import os\n\ndef f(x: int) -> int:\n    return x\n",
+            "RES002",
         ),
         (
-            "from_math_ceil_trunc_fabs.py",
-            "from math import ceil, trunc, fabs\n\ndef f(x: int) -> int:\n    return ceil(x) + trunc(x) + int(fabs(x))\n",
-            "top-level `def`",
-        ),
-        (
-            "float_param.py",
-            "def f(x: float) -> int:\n    return 0\n",
-            "must be typed `int` or `i64`",
-        ),
-        (
-            "float_return.py",
-            "def f(x: int) -> float:\n    return 1.5\n",
-            "must declare return type",
-        ),
-        (
-            "float_literal.py",
-            "def f(x: int) -> int:\n    y: int = 1.5\n    return y + x\n",
-            "unsupported expression",
+            "from_json_loads.py",
+            "from json import loads\n\ndef f(x: int) -> int:\n    return x\n",
+            "RES002",
         ),
         (
             "math_method_no_import.py",
-            "def f(x: int) -> int:\n    return math.floor(x)\n",
+            "def f(x: float) -> int:\n    return math.floor(x)\n",
             "unsupported expression",
         ),
         (
-            "min_max_call.py",
-            "def f(x: int) -> int:\n    return min(x, 0)\n",
+            "float_to_int_return.py",
+            "def f(x: float) -> int:\n    return x\n",
+            "`int`-returning function must return an `int` expression",
+        ),
+        (
+            "float_into_int_local.py",
+            "def f(x: int) -> int:\n    y: int = 1.5\n    return y + x\n",
+            "without `int(...)`",
+        ),
+        (
+            "str_param.py",
+            "def f(s: str) -> int:\n    return 0\n",
+            "must be typed `int`, `i64`, `float`, or `f64`",
+        ),
+        (
+            "math_bitnot_float.py",
+            "def f(x: float) -> float:\n    return ~x\n",
+            "unsupported on `f64`",
+        ),
+        (
+            "min_wrong_arity.py",
+            "def f(x: int) -> int:\n    return min(x, 0, 1)\n",
             "unsupported expression",
         ),
     ];
