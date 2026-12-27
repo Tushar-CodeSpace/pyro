@@ -355,6 +355,8 @@ pub enum BinaryOp {
     And,
     Eq,
     NotEq,
+    Is,
+    IsNot,
     Lt,
     LtEq,
     Gt,

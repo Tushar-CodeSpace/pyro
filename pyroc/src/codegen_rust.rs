@@ -52,6 +52,7 @@ struct Emitter {
     line_map: CodegenLineMap,
     dict_vars: HashSet<String>,
     str_dict_vars: HashSet<String>,
+    current_ret_type: Option<TypeExpr>,
 }
 
 impl Emitter {
@@ -63,6 +64,7 @@ impl Emitter {
             line_map: CodegenLineMap::new(),
             dict_vars: HashSet::new(),
             str_dict_vars: HashSet::new(),
+            current_ret_type: None,
         }
     }
 
@@ -135,10 +137,10 @@ impl Emitter {
             Some("std" | "core" | "alloc")
         );
 
-        // Built-in static `.py` math shim calls are rewritten inline (no `use math::...`).
+        // Built-in static `.py` math/sys shim calls are rewritten inline (no `use math::...`).
         if module.source_kind == SourceKind::Py
             && imp.relative_level == 0
-            && imp.module == ["math"]
+            && (imp.module == ["math"] || imp.module == ["sys"])
         {
             return;
         }
@@ -352,8 +354,10 @@ impl Emitter {
         self.indent += 1;
         let saved_dicts = self.dict_vars.clone();
         let saved_str_dicts = self.str_dict_vars.clone();
+        let saved_ret = self.current_ret_type.clone();
         self.dict_vars.clear();
         self.str_dict_vars.clear();
+        self.current_ret_type = if is_main { None } else { f.ret_type.clone() };
         for p in &f.params {
             locals.insert(p.name.clone());
             if p.ty.as_ref().is_some_and(is_dict_type) {
@@ -366,6 +370,7 @@ impl Emitter {
         self.emit_block(&f.body, module, locals, false);
         self.dict_vars = saved_dicts;
         self.str_dict_vars = saved_str_dicts;
+        self.current_ret_type = saved_ret;
         self.indent -= 1;
         self.line("}", f.span);
         self.line("", f.span);
@@ -545,7 +550,11 @@ impl Emitter {
             }
             Stmt::Return { value, span } => {
                 if let Some(v) = value {
-                    let s = self.fmt_expr(v, module);
+                    let s = maybe_coerce_string_lit(
+                        v,
+                        self.current_ret_type.as_ref(),
+                        self.fmt_expr(v, module),
+                    );
                     self.line(&format!("return {s};"), *span);
                 } else {
                     self.line("return;", *span);
@@ -757,7 +766,21 @@ impl Emitter {
                 }
             }
             Expr::None(_) => "None".to_string(),
-            Expr::Ident(name, _) => name.clone(),
+            Expr::Ident(name, _) => {
+                if module.source_kind == SourceKind::Py {
+                    if let Some(sym) = resolve_from_import_symbol(name, "math", module)
+                        && let Some(rendered) = fmt_py_math_const(sym)
+                    {
+                        return rendered.to_string();
+                    }
+                    if let Some(sym) = resolve_from_import_symbol(name, "sys", module)
+                        && let Some(rendered) = fmt_py_sys_attr(sym)
+                    {
+                        return rendered.to_string();
+                    }
+                }
+                name.clone()
+            }
             Expr::Path(parts, _) => parts.join("::"),
             Expr::Unary { op, expr: inner, .. } => {
                 let op_str = match op {
@@ -788,6 +811,24 @@ impl Emitter {
                             "{{ let __pyro_a = {l}; let __pyro_b = {r}; let __pyro_r = __pyro_a % __pyro_b; if __pyro_r != 0 && (__pyro_r < 0) != (__pyro_b < 0) {{ __pyro_r + __pyro_b }} else {{ __pyro_r }} }}"
                         )
                     }
+                    BinaryOp::Is => {
+                        if matches!(right.as_ref(), Expr::None(_))
+                            && !matches!(left.as_ref(), Expr::None(_))
+                        {
+                            format!("({l}).is_none()")
+                        } else {
+                            format!("({l} == {r})")
+                        }
+                    }
+                    BinaryOp::IsNot => {
+                        if matches!(right.as_ref(), Expr::None(_))
+                            && !matches!(left.as_ref(), Expr::None(_))
+                        {
+                            format!("({l}).is_some()")
+                        } else {
+                            format!("({l} != {r})")
+                        }
+                    }
                     _ => {
                         let op_str = match op {
                             BinaryOp::Or => "||",
@@ -808,7 +849,9 @@ impl Emitter {
                             BinaryOp::Mul => "*",
                             BinaryOp::Div => "/",
                             BinaryOp::Mod => "%",
-                            BinaryOp::Pow | BinaryOp::FloorDiv => unreachable!(),
+                            BinaryOp::Pow | BinaryOp::FloorDiv | BinaryOp::Is | BinaryOp::IsNot => {
+                                unreachable!()
+                            }
                         };
                         format!("({l} {op_str} {r})")
                     }
@@ -821,19 +864,37 @@ impl Emitter {
                 args,
                 ..
             } => {
-                // Rewrite built-in static `.py` math shim calls like `math.floor(x)` inline.
+                // Rewrite built-in static `.py` math/sys shim calls inline.
                 if module.source_kind == SourceKind::Py
-                    && args.len() == 1
                     && let Expr::Ident(name, _) = receiver.as_ref()
-                    && module.symbols.imports.iter().any(|imp| {
-                        imp.relative_level == 0
-                            && imp.module == ["math"]
-                            && imp.alias.as_deref().unwrap_or("math") == name.as_str()
-                    })
-                    && let Some(rendered) =
-                        fmt_py_math_call(method, &self.fmt_expr(&args[0].value, module))
                 {
-                    return rendered;
+                    if has_module_import(name, "math", module) {
+                        if args.len() == 1
+                            && let Some(rendered) =
+                                fmt_py_math_call(method, &self.fmt_expr(&args[0].value, module))
+                        {
+                            return rendered;
+                        }
+                        if args.len() == 2
+                            && let Some(rendered) = fmt_py_math_call2(
+                                method,
+                                &self.fmt_expr(&args[0].value, module),
+                                &self.fmt_expr(&args[1].value, module),
+                            )
+                        {
+                            return rendered;
+                        }
+                    }
+                    if has_module_import(name, "sys", module) && method == "exit" {
+                        return if args.is_empty() {
+                            "std::process::exit(0)".to_string()
+                        } else {
+                            format!(
+                                "std::process::exit(({}) as i32)",
+                                self.fmt_expr(&args[0].value, module)
+                            )
+                        };
+                    }
                 }
                 // Rewrite `Enum.Variant(args)` to `Enum::Variant(args)` when receiver is an enum.
                 if let Expr::Ident(name, _) = receiver.as_ref() {
@@ -867,11 +928,24 @@ impl Emitter {
                 format!("{recv}.{rust_method}({})", rendered.join(", "))
             }
             Expr::Field { object, field, .. } => {
-                if let Expr::Ident(name, _) = object.as_ref()
-                    && (module.symbols.is_enum_variant(name, field)
-                        || is_imported_module_name(name, module))
-                {
-                    return format!("{name}::{field}");
+                if let Expr::Ident(name, _) = object.as_ref() {
+                    if module.source_kind == SourceKind::Py {
+                        if has_module_import(name, "math", module)
+                            && let Some(rendered) = fmt_py_math_const(field)
+                        {
+                            return rendered.to_string();
+                        }
+                        if has_module_import(name, "sys", module)
+                            && let Some(rendered) = fmt_py_sys_attr(field)
+                        {
+                            return rendered.to_string();
+                        }
+                    }
+                    if module.symbols.is_enum_variant(name, field)
+                        || is_imported_module_name(name, module)
+                    {
+                        return format!("{name}::{field}");
+                    }
                 }
                 format!("{}.{field}", self.fmt_expr(object, module))
             }
@@ -1032,23 +1106,43 @@ impl Emitter {
                         self.fmt_expr(&args[1].value, module)
                     );
                 }
-                other if module.source_kind == SourceKind::Py && args.len() == 1 && args[0].name.is_none() => {
-                    let target_math = module.symbols.imports.iter().find_map(|imp| {
-                        if imp.relative_level != 0 || imp.module != ["math"] {
-                            return None;
+                other if module.source_kind == SourceKind::Py
+                    && args.iter().all(|a| a.name.is_none()) =>
+                {
+                    if let Some(math_fn) = resolve_from_import_symbol(other, "math", module) {
+                        if args.len() == 1
+                            && let Some(rendered) =
+                                fmt_py_math_call(math_fn, &self.fmt_expr(&args[0].value, module))
+                        {
+                            return rendered;
                         }
-                        imp.names.as_ref()?.iter().find_map(|n| {
-                            let local = n.alias.as_deref().unwrap_or(n.name.as_str());
-                            (local == other).then_some(n.name.as_str())
-                        })
-                    });
-                    if let Some(math_fn) = target_math
-                        && let Some(rendered) =
-                            fmt_py_math_call(math_fn, &self.fmt_expr(&args[0].value, module))
-                    {
-                        return rendered;
+                        if args.len() == 2
+                            && let Some(rendered) = fmt_py_math_call2(
+                                math_fn,
+                                &self.fmt_expr(&args[0].value, module),
+                                &self.fmt_expr(&args[1].value, module),
+                            )
+                        {
+                            return rendered;
+                        }
                     }
-                    // Fall through to normal call emission if not a static math import.
+                    if let Some("exit") = resolve_from_import_symbol(other, "sys", module) {
+                        return if args.is_empty() {
+                            "std::process::exit(0)".to_string()
+                        } else {
+                            format!(
+                                "std::process::exit(({}) as i32)",
+                                self.fmt_expr(&args[0].value, module)
+                            )
+                        };
+                    }
+                    if module.symbols.is_struct(other) {
+                        let rendered: Vec<String> = args
+                            .iter()
+                            .map(|a| self.fmt_expr(&a.value, module))
+                            .collect();
+                        return format!("{other}::new({})", rendered.join(", "));
+                    }
                     let callee_str = self.fmt_expr(callee, module);
                     let rendered: Vec<String> = args
                         .iter()
@@ -1118,8 +1212,76 @@ fn fmt_py_math_call(func_name: &str, arg: &str) -> Option<String> {
             "{{ let __pyro_x = ({arg}) as f64; if __pyro_x < 0.0_f64 {{ panic!(\"ValueError: expected a nonnegative input, got {{}}\", __pyro_x); }} __pyro_x.sqrt() }}"
         )),
         "fabs" => Some(format!("((({arg}) as f64).abs())")),
+        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "exp"
+        | "log2" | "log10" => Some(format!("((({arg}) as f64).{func_name}())")),
+        "log" => Some(format!("((({arg}) as f64).ln())")),
+        "degrees" => Some(format!("((({arg}) as f64).to_degrees())")),
+        "radians" => Some(format!("((({arg}) as f64).to_radians())")),
+        "isnan" => Some(format!("((({arg}) as f64).is_nan())")),
+        "isinf" => Some(format!("((({arg}) as f64).is_infinite())")),
+        "isfinite" => Some(format!("((({arg}) as f64).is_finite())")),
         _ => None,
     }
+}
+
+fn fmt_py_math_call2(func_name: &str, arg1: &str, arg2: &str) -> Option<String> {
+    match func_name {
+        "pow" => Some(format!("((({arg1}) as f64).powf(({arg2}) as f64))")),
+        "atan2" => Some(format!("((({arg1}) as f64).atan2(({arg2}) as f64))")),
+        "hypot" => Some(format!("((({arg1}) as f64).hypot(({arg2}) as f64))")),
+        "log" => Some(format!("((({arg1}) as f64).log(({arg2}) as f64))")),
+        _ => None,
+    }
+}
+
+fn fmt_py_math_const(name: &str) -> Option<&'static str> {
+    match name {
+        "pi" => Some("std::f64::consts::PI"),
+        "e" => Some("std::f64::consts::E"),
+        "tau" => Some("std::f64::consts::TAU"),
+        "inf" => Some("f64::INFINITY"),
+        "nan" => Some("f64::NAN"),
+        _ => None,
+    }
+}
+
+fn fmt_py_sys_attr(name: &str) -> Option<&'static str> {
+    match name {
+        "argv" => Some("std::env::args().collect::<Vec<String>>()"),
+        "platform" => Some(
+            "(match std::env::consts::OS { \"macos\" => \"darwin\", \"windows\" => \"win32\", other => other }).to_string()",
+        ),
+        _ => None,
+    }
+}
+
+fn has_module_import(local_name: &str, target_module: &str, module: &IrModule) -> bool {
+    module.symbols.imports.iter().any(|imp| {
+        imp.relative_level == 0
+            && imp.names.is_none()
+            && imp.module.len() == 1
+            && imp.module[0] == target_module
+            && imp.alias.as_deref().unwrap_or(target_module) == local_name
+    })
+}
+
+fn resolve_from_import_symbol<'a>(
+    local_name: &str,
+    target_module: &str,
+    module: &'a IrModule,
+) -> Option<&'a str> {
+    module.symbols.imports.iter().find_map(|imp| {
+        if imp.relative_level != 0
+            || imp.module.len() != 1
+            || imp.module[0] != target_module
+        {
+            return None;
+        }
+        imp.names.as_ref()?.iter().find_map(|n| {
+            let local = n.alias.as_deref().unwrap_or(n.name.as_str());
+            (local == local_name).then_some(n.name.as_str())
+        })
+    })
 }
 
 fn assign_op_str(op: AssignOp) -> &'static str {
@@ -1295,6 +1457,7 @@ fn map_primitive_type(name: &str) -> String {
         "List" | "list" => "Vec".to_string(),
         "Dict" | "Map" | "dict" => "std::collections::HashMap".to_string(),
         "Set" | "set" => "std::collections::HashSet".to_string(),
+        "Optional" => "Option".to_string(),
         other => other.to_string(),
     }
 }

@@ -143,14 +143,8 @@ impl Parser {
             if self.is_item_start() {
                 items.push(self.parse_item()?);
             } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "class") {
-                return Err(Diagnostic::error(
-                    "PAR004",
-                    "Python `class` declarations are not yet supported in static `pyroc` mode",
-                    self.peek().span,
-                )
-                .with_help(
-                    "model data with `struct` or run this script with `pyro-interp` or `python3`",
-                ));
+                let mut class_items = self.parse_class(false)?;
+                items.append(&mut class_items);
             } else if self.check(&TokenKind::Return) {
                 return Err(Diagnostic::error(
                     "PAR004",
@@ -371,6 +365,166 @@ impl Parser {
         }
         self.expect(&TokenKind::RBracket, "']'")?;
         Ok(params)
+    }
+
+    fn parse_class(&mut self, is_pub: bool) -> Result<Vec<Item>, Diagnostic> {
+        let start = self.advance().span; // 'class'
+        let (name, _) = self.expect_ident("class name")?;
+        let type_params = self.parse_type_params()?;
+        if self.check(&TokenKind::LParen) {
+            return Err(Diagnostic::error(
+                "PAR004",
+                "class inheritance is not yet supported in static `pyroc` mode",
+                self.peek().span,
+            )
+            .with_help("use composition with typed fields, or run with `pyro-interp` or `python3`"));
+        }
+        self.expect(&TokenKind::Colon, "':'")?;
+        self.expect(&TokenKind::Newline, "newline")?;
+        self.expect(&TokenKind::Indent, "indented class body")?;
+
+        let mut fields: Vec<FieldDef> = Vec::new();
+        let mut raw_methods: Vec<FnDef> = Vec::new();
+        self.skip_newlines_and_semicolons();
+        while !matches!(self.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
+            if self.eat(&TokenKind::Pass) {
+                self.expect_newline_or_eof()?;
+            } else if self.check(&TokenKind::Def) {
+                raw_methods.push(self.parse_fn(false)?);
+            } else if matches!(self.peek_kind(), TokenKind::Ident(_))
+                && self.peek_next_kind() == Some(&TokenKind::Colon)
+            {
+                let (fname, fstart) = self.expect_ident("field name")?;
+                self.expect(&TokenKind::Colon, "':'")?;
+                let ty = self.parse_type()?;
+                if self.check(&TokenKind::Eq) {
+                    return Err(Diagnostic::error(
+                        "PAR004",
+                        "class-level default field values are not yet supported in static `pyroc` mode",
+                        self.peek().span,
+                    )
+                    .with_help("initialize default values inside `def __init__(self, ...):`"));
+                }
+                let fend = ty.span();
+                self.expect_newline_or_eof()?;
+                fields.push(FieldDef {
+                    is_pub: true,
+                    name: fname,
+                    ty,
+                    span: fstart.merge(fend),
+                });
+            } else {
+                return Err(Diagnostic::error(
+                    "PAR004",
+                    format!(
+                        "unsupported item inside `class` body, found {}",
+                        describe_token(self.peek_kind())
+                    ),
+                    self.peek().span,
+                )
+                .with_help(
+                    "use typed fields and `def` methods inside `class`, or run with `pyro-interp` or `python3`",
+                ));
+            }
+            self.skip_newlines_and_semicolons();
+        }
+        let end = self.expect(&TokenKind::Dedent, "dedent")?.span;
+        let class_span = start.merge(end);
+
+        let mut methods: Vec<FnDef> = Vec::new();
+        let mut has_new = false;
+        for mut m in raw_methods {
+            if m.name == "__init__" {
+                let lowered = lower_class_init(&mut fields, m)?;
+                has_new = true;
+                methods.push(lowered);
+            } else {
+                if m.name == "new" {
+                    has_new = true;
+                }
+                if block_mutates_self(&m.body) {
+                    for p in &mut m.params {
+                        if p.name == "self" && matches!(p.self_kind, Some(SelfKind::Ref)) {
+                            p.self_kind = Some(SelfKind::MutRef);
+                        }
+                    }
+                }
+                methods.push(m);
+            }
+        }
+
+        // Dataclass-style convenience: if typed fields were declared with no `__init__`/`new`,
+        // synthesize `pub fn new(...) -> Self` so `ClassName(args)` works naturally.
+        if !has_new && !fields.is_empty() {
+            let params = fields
+                .iter()
+                .map(|f| Param {
+                    name: f.name.clone(),
+                    ty: Some(f.ty.clone()),
+                    self_kind: None,
+                    span: f.span,
+                })
+                .collect();
+            let lit_fields = fields
+                .iter()
+                .map(|f| (f.name.clone(), Expr::Ident(f.name.clone(), f.span)))
+                .collect();
+            methods.insert(
+                0,
+                FnDef {
+                    is_pub: true,
+                    name: "new".to_string(),
+                    type_params: Vec::new(),
+                    params,
+                    ret_type: Some(TypeExpr::Named {
+                        path: vec!["Self".to_string()],
+                        args: Vec::new(),
+                        span: class_span,
+                    }),
+                    body: vec![Stmt::Return {
+                        value: Some(Expr::StructLit {
+                            path: vec!["Self".to_string()],
+                            fields: lit_fields,
+                            span: class_span,
+                        }),
+                        span: class_span,
+                    }],
+                    span: class_span,
+                },
+            );
+        }
+
+        let struct_item = Item::Struct(StructDef {
+            is_pub,
+            name: name.clone(),
+            type_params: type_params.clone(),
+            fields,
+            span: class_span,
+        });
+
+        let mut out = vec![struct_item];
+        if !methods.is_empty() {
+            let type_args = type_params
+                .iter()
+                .map(|tp| TypeExpr::Named {
+                    path: vec![tp.clone()],
+                    args: Vec::new(),
+                    span: class_span,
+                })
+                .collect();
+            out.push(Item::Impl(ImplDef {
+                type_params,
+                trait_name: None,
+                target: TypeExpr::Named {
+                    path: vec![name],
+                    args: type_args,
+                    span: class_span,
+                },
+                methods,
+                span: class_span,
+            }));
+        }
+        Ok(out)
     }
 
     fn parse_struct(&mut self, is_pub: bool) -> Result<StructDef, Diagnostic> {
@@ -1368,6 +1522,23 @@ impl Parser {
                 TokenKind::LtEq => BinaryOp::LtEq,
                 TokenKind::Gt => BinaryOp::Gt,
                 TokenKind::GtEq => BinaryOp::GtEq,
+                TokenKind::Is => {
+                    self.advance();
+                    let is_op = if self.eat(&TokenKind::Not) {
+                        BinaryOp::IsNot
+                    } else {
+                        BinaryOp::Is
+                    };
+                    let right = self.parse_bitor()?;
+                    let span = left.span().merge(right.span());
+                    left = Expr::Binary {
+                        left: Box::new(left),
+                        op: is_op,
+                        right: Box::new(right),
+                        span,
+                    };
+                    continue;
+                }
                 _ => break,
             };
             self.advance();
@@ -1950,5 +2121,173 @@ fn describe_token(kind: &TokenKind) -> String {
         TokenKind::Str(_) => "string literal".to_string(),
         TokenKind::FStr(_) => "f-string literal".to_string(),
         other => format!("'{other:?}'"),
+    }
+}
+
+fn lower_class_init(fields: &mut Vec<FieldDef>, init: FnDef) -> Result<FnDef, Diagnostic> {
+    let params: Vec<Param> = init
+        .params
+        .into_iter()
+        .filter(|p| p.name != "self")
+        .collect();
+    let mut param_types: std::collections::HashMap<String, TypeExpr> =
+        std::collections::HashMap::new();
+    for p in &params {
+        if let Some(ty) = &p.ty {
+            param_types.insert(p.name.clone(), ty.clone());
+        }
+    }
+
+    let mut body: Vec<Stmt> = Vec::new();
+    let mut assigned_fields: Vec<String> = Vec::new();
+
+    for stmt in init.body {
+        match stmt {
+            Stmt::Pass(_) => continue,
+            Stmt::Assign {
+                target: Expr::Field { object, field, .. },
+                op: AssignOp::Assign,
+                value,
+                span,
+            } if matches!(object.as_ref(), Expr::Ident(n, _) if n == "self") => {
+                let field_ty = if let Some(existing) = fields.iter().find(|f| f.name == field) {
+                    existing.ty.clone()
+                } else if let Some(inferred) = infer_init_field_type(&value, &param_types, span) {
+                    fields.push(FieldDef {
+                        is_pub: true,
+                        name: field.clone(),
+                        ty: inferred.clone(),
+                        span,
+                    });
+                    inferred
+                } else {
+                    return Err(Diagnostic::error(
+                        "PAR004",
+                        format!(
+                            "cannot infer static type for field `self.{field}` in `__init__`"
+                        ),
+                        span,
+                    )
+                    .with_help(format!(
+                        "declare `{field}: <Type>` at class level, or assign from a typed parameter or literal"
+                    )));
+                };
+
+                let tmp_name = format!("__pyro_f_{field}");
+                body.push(Stmt::Let {
+                    name: tmp_name,
+                    ty: Some(field_ty),
+                    explicit_let: false,
+                    explicit_mut: false,
+                    value,
+                    span,
+                });
+                if !assigned_fields.contains(&field) {
+                    assigned_fields.push(field);
+                }
+            }
+            other => body.push(other),
+        }
+    }
+
+    for f in fields.iter() {
+        if !assigned_fields.contains(&f.name) {
+            return Err(Diagnostic::error(
+                "PAR004",
+                format!("field `{}` is not initialized in `__init__`", f.name),
+                init.span,
+            )
+            .with_help(format!("assign `self.{} = ...` inside `__init__`", f.name)));
+        }
+    }
+
+    let lit_fields: Vec<(String, Expr)> = fields
+        .iter()
+        .map(|f| {
+            (
+                f.name.clone(),
+                Expr::Ident(format!("__pyro_f_{}", f.name), f.span),
+            )
+        })
+        .collect();
+    body.push(Stmt::Return {
+        value: Some(Expr::StructLit {
+            path: vec!["Self".to_string()],
+            fields: lit_fields,
+            span: init.span,
+        }),
+        span: init.span,
+    });
+
+    Ok(FnDef {
+        is_pub: true,
+        name: "new".to_string(),
+        type_params: init.type_params,
+        params,
+        ret_type: Some(TypeExpr::Named {
+            path: vec!["Self".to_string()],
+            args: Vec::new(),
+            span: init.span,
+        }),
+        body,
+        span: init.span,
+    })
+}
+
+fn infer_init_field_type(
+    value: &Expr,
+    param_types: &std::collections::HashMap<String, TypeExpr>,
+    span: Span,
+) -> Option<TypeExpr> {
+    let named = |s: &str| TypeExpr::Named {
+        path: vec![s.to_string()],
+        args: Vec::new(),
+        span,
+    };
+    match value {
+        Expr::Ident(name, _) => param_types.get(name).cloned(),
+        Expr::Int(_, _) => Some(named("int")),
+        Expr::Float(_, _) => Some(named("float")),
+        Expr::Bool(_, _) => Some(named("bool")),
+        Expr::Str(_, _) => Some(named("str")),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+            ..
+        } => match expr.as_ref() {
+            Expr::Int(_, _) => Some(named("int")),
+            Expr::Float(_, _) => Some(named("float")),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn block_mutates_self(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_mutates_self)
+}
+
+fn stmt_mutates_self(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Assign { target, .. } => expr_roots_at_self(target),
+        Stmt::If {
+            branches,
+            else_body,
+            ..
+        } => {
+            branches.iter().any(|(_, b)| block_mutates_self(b))
+                || else_body.as_deref().is_some_and(block_mutates_self)
+        }
+        Stmt::For { body, .. } | Stmt::While { body, .. } => block_mutates_self(body),
+        Stmt::Match { arms, .. } => arms.iter().any(|a| block_mutates_self(&a.body)),
+        _ => false,
+    }
+}
+
+fn expr_roots_at_self(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(name, _) => name == "self",
+        Expr::Field { object, .. } | Expr::Index { object, .. } => expr_roots_at_self(object),
+        _ => false,
     }
 }

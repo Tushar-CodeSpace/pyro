@@ -8,8 +8,18 @@ use crate::lexer::tokenize;
 use crate::parser::parse;
 use crate::span::{Diagnostic, SourceMap, Span};
 
-/// Pure `math` module functions lowered directly in `.py` mode without CPython fallback.
-pub const BUILTIN_PY_MATH: &[&str] = &["floor", "ceil", "trunc", "sqrt", "fabs"];
+/// Pure `math` module symbols lowered directly in `.py` mode without CPython fallback.
+pub const BUILTIN_PY_MATH: &[&str] = &[
+    "floor", "ceil", "trunc", "sqrt", "fabs",
+    "sin", "cos", "tan", "asin", "acos", "atan",
+    "sinh", "cosh", "tanh", "exp", "log", "log2", "log10",
+    "degrees", "radians", "isnan", "isinf", "isfinite",
+    "pow", "atan2", "hypot",
+    "pi", "e", "tau", "inf", "nan",
+];
+
+/// Pure `sys` module symbols lowered directly in `.py` mode without CPython fallback.
+pub const BUILTIN_PY_SYS: &[&str] = &["exit", "argv", "platform"];
 
 /// Built-in dynamic runtime features intentionally rejected by Pyro.
 pub const FORBIDDEN_BUILTINS: &[&str] = &[
@@ -141,7 +151,7 @@ pub fn stdlib_import_hint(module_root: &str) -> Option<&'static str> {
             "CPython module 'os' is not yet mapped in Pyro; pass explicit env/path values or run with `python3`",
         ),
         "sys" => Some(
-            "CPython module 'sys' is not yet mapped in Pyro; pass explicit arguments or run with `python3`",
+            "CPython 'sys' supports static subset {exit, argv, platform} in '.py' mode; use one of those or run with `python3`",
         ),
         "json" => Some(
             "CPython module 'json' is not yet mapped in Pyro; use typed inputs or run with `python3`",
@@ -150,7 +160,7 @@ pub fn stdlib_import_hint(module_root: &str) -> Option<&'static str> {
             "CPython module 're' is not yet mapped in Pyro; use plain string checks or run with `python3`",
         ),
         "math" => Some(
-            "CPython 'math' supports static subset {floor, ceil, trunc, sqrt, fabs} in '.py' mode; use one of those or run with `python3`",
+            "CPython 'math' supports static functions {floor, ceil, trunc, sqrt, fabs, sin, cos, tan, asin, acos, atan, sinh, cosh, tanh, exp, log, log2, log10, degrees, radians, isnan, isinf, isfinite, pow, atan2, hypot} and constants {pi, e, tau, inf, nan} in '.py' mode; run with `python3` for others",
         ),
         "pathlib" => Some(
             "CPython module 'pathlib' is not yet mapped in Pyro; pass explicit file path strings or run with `python3`",
@@ -358,7 +368,33 @@ fn load_imports(
                                     n.span,
                                 )
                                 .with_help(
-                                    "supported static 'math' functions are: floor, ceil, trunc, sqrt, fabs; run with `python3` for others",
+                                    "supported static 'math' symbols include floor, ceil, trunc, sqrt, fabs, sin, cos, tan, asin, acos, atan, sinh, cosh, tanh, exp, log, log2, log10, degrees, radians, isnan, isinf, isfinite, pow, atan2, hypot, pi, e, tau, inf, nan; run with `python3` for others",
+                                ),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        // In `.py` mode, map `import sys` / `from sys import ...` to the built-in static shim
+        // when no local `sys.py` file shadows it.
+        if is_py_module && imp.relative_level == 0 && imp.module == ["sys"] {
+            let local_sys = base_dir.join("sys.py").is_file()
+                || project_root.join("sys.py").is_file();
+            if !local_sys {
+                if let Some(names) = &imp.names {
+                    for n in names {
+                        if !BUILTIN_PY_SYS.contains(&n.name.as_str()) {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    "RES002",
+                                    format!("unsupported symbol '{}' in static 'sys' shim", n.name),
+                                    n.span,
+                                )
+                                .with_help(
+                                    "supported static 'sys' symbols are: exit, argv, platform; run with `python3` for others",
                                 ),
                             );
                         }

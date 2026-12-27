@@ -510,6 +510,8 @@ fn fmt_expr(expr: &Expr) -> String {
                 BinaryOp::And => "and",
                 BinaryOp::Eq => "==",
                 BinaryOp::NotEq => "!=",
+                BinaryOp::Is => "is",
+                BinaryOp::IsNot => "is not",
                 BinaryOp::Lt => "<",
                 BinaryOp::LtEq => "<=",
                 BinaryOp::Gt => ">",

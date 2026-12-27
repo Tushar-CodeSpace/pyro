@@ -47,13 +47,15 @@ Circular imports across modules or packages fail with `RES010`.
 
 ## Built-In Static Shims (`.py` Mode)
 
-- **`math` subset:** `import math` (or `import math as m`) and `from math import floor, ceil, trunc, sqrt, fabs` (including aliases) lower directly to Rust float/int intrinsics with zero CPython fallback. Unsupported `math` symbols fail with `RES002`.
+- **`math` subset:** `import math` (or `import math as m`) and `from math import ...` lower directly to Rust float/int intrinsics with zero CPython fallback. Unsupported `math` symbols fail with `RES002`.
   - **Edge-case contract:** Arguments are evaluated once and widened via `as f64` (exact for integers with `|x| <= 2^53`; larger `int` values may lose precision). `VER001`-`VER006` rules are unchanged because these guards live in Rust codegen.
   - `floor`, `ceil`, `trunc`: return `int` (`i64`) within `[-2^63, 2^63)`. Panics with `ValueError` on `NaN`, `OverflowError` on `+inf`/`-inf`, and `OverflowError` when the rounded value falls outside `[-2^63, 2^63)` (avoiding Rust's silent saturating `f64 as i64` cast).
   - `sqrt`: panics with `ValueError` on negative inputs (including `-inf`), and preserves `NaN`, `+inf`, `+0.0`, and `-0.0` per IEEE 754 / Python 3.
   - `fabs`: lowers to `f64::abs`, matching Python 3 on `NaN`, `+inf`, `-inf`, and `-0.0 -> +0.0`.
+  - Additional 1-arg/2-arg functions (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `exp`, `log`, `log2`, `log10`, `degrees`, `radians`, `isnan`, `isinf`, `isfinite`, `pow`, `atan2`, `hypot`) and constants (`pi`, `e`, `tau`, `inf`, `nan`) lower directly to Rust `f64` intrinsics and constants.
+- **`sys` subset:** `import sys` and `from sys import exit, argv, platform` lower directly to `std::process::exit`, `std::env::args().collect::<Vec<String>>()`, and Python-normalized `std::env::consts::OS`. Unsupported `sys` symbols fail with `RES002`.
 - **Two-argument `min(a, b)` / `max(a, b)`:** Lower directly to `std::cmp::min` / `std::cmp::max`.
-- Other CPython stdlib modules (`os`, `sys`, `json`, `re`, `pathlib`) remain rejected with targeted `RES002` guidance.
+- Other CPython stdlib modules (`os`, `json`, `re`, `pathlib`) remain rejected with targeted `RES002` guidance.
 
 ## Forbidden Dynamic Features
 
@@ -69,8 +71,8 @@ Use `pyro-interp` or `python3` for scripts requiring dynamic features.
 
 | Area | Pyro Behavior | Workaround / Alternative |
 | :--- | :--- | :--- |
-| `class` declarations | Rejected at parse time (`PAR004`) | Model data with typed functions/structs/dicts in `.py`, or run with `pyro-interp`/`python3` |
-| `is not None` | Rejected at parse time (`PAR001`) | Use explicit comparisons supported by the parser or run with `pyro-interp`/`python3` |
+| `class` declarations | Basic single classes with typed fields, `__init__`, and methods lower to Rust `struct` + `impl` (`ClassName(args)` -> `ClassName::new(args)`, mutating methods auto-use `&mut self`). Inheritance, decorators, and default field values fail with `PAR004` | Use composition in `.py`, or run with `pyro-interp`/`python3` |
+| `is` / `is not` | Supported (including `is None` / `is not None` lowering to `.is_none()` / `.is_some()` on `Option<T>` / `Optional[T]`) | Works natively for static `Option<T>` and value types |
 | Missing dict key | `d[k]` and `d[k] += v` panic with a Rust error message (no catchable `KeyError`) | Ensure keys are inserted before lookup/update |
 | Move semantics in `for` | `for x in nums:` consumes `nums`, so reading `len(nums)` afterward triggers `E0382` | Capture `n: int = len(nums)` before the loop |
 | CPython C-API extensions | Unsupported | Run with `python3` |

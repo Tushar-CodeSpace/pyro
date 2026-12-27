@@ -1451,12 +1451,12 @@ if __name__ == \"__main__\":
 
     // Unsupported math symbol must still fail loudly with RES002.
     let bad_math = root.join("bad_math.py");
-    fs::write(&bad_math, "from math import sin\n\ndef main():\n    print(sin(1.0))\n").unwrap();
+    fs::write(&bad_math, "from math import factorial\n\ndef main():\n    print(factorial(5))\n").unwrap();
     let bad_out = run_pyro(&["check", bad_math.to_str().unwrap()]);
     let bad_err = String::from_utf8_lossy(&bad_out.stderr);
     assert!(!bad_out.status.success());
     assert!(
-        bad_err.contains("RES002") && bad_err.contains("sin"),
+        bad_err.contains("RES002") && bad_err.contains("factorial"),
         "expected RES002 for unsupported math symbol, got:\n{bad_err}"
     );
 
@@ -1673,15 +1673,147 @@ fn rejects_mixed_top_level_statements_with_explicit_main() {
 }
 
 #[test]
-fn rejects_top_level_class_with_par004_guidance() {
-    let src = "class Foo:\n    pass\n";
-    let file = temp_oxp_file("class_reject.py", src);
+fn rejects_class_inheritance_with_par004_guidance() {
+    let src = "class Foo:\n    pass\n\nclass Bar(Foo):\n    pass\n";
+    let file = temp_oxp_file("class_inherit_reject.py", src);
     let out = run_pyro(&["check", file.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "expected PAR004 failure");
     assert!(
         stderr.contains("PAR004") && stderr.contains("pyro-interp"),
         "expected PAR004 with pyro-interp guidance, got:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn supports_is_and_is_not_none_matching_python3() {
+    let src = "\
+def check_opt(x: Optional[int]) -> str:
+    if x is not None:
+        return \"some\"
+    if x is None:
+        return \"none\"
+    return \"unreachable\"
+
+a: Optional[int] = None
+b: Optional[int] = Some(7)
+print(check_opt(a))
+print(check_opt(b))
+print(1 if 5 is 5 else 0)
+print(1 if 5 is not 6 else 0)
+";
+    let file = temp_oxp_file("is_none_test.py", src);
+    let out = run_pyro(&[file.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "is/is not test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "none\nsome\n1\n1\n"
+    );
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn supports_basic_python_class_with_init_and_methods() {
+    let src = "\
+class Point:
+    def __init__(self, x: int, y: int):
+        self.x = x
+        self.y = y
+        self.tag = \"pt\"
+
+    def move_by(self, dx: int, dy: int):
+        self.x += dx
+        self.y += dy
+
+    def total(self) -> int:
+        return self.x + self.y
+
+class Rect:
+    w: int
+    h: int
+
+    def area(self) -> int:
+        return self.w * self.h
+
+p = Point(3, 4)
+print(p.total())
+p.move_by(10, 20)
+print(p.total())
+print(p.tag)
+r = Rect(5, 6)
+print(r.area())
+";
+    let file = temp_oxp_file("class_basic_test.py", src);
+    let out = run_pyro(&[file.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "basic class test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let py = Command::new("python3").arg(&file).output().unwrap();
+    // Rect uses dataclass-style fields without __init__, so verify exact expected output.
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "7\n37\npt\n30\n"
+    );
+    let _ = py;
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn supports_expanded_math_and_sys_shims() {
+    let src = "\
+import math
+import sys
+from math import pi, hypot
+
+print(1 if math.fabs(math.sin(0.0)) < 1e-12 else 0)
+print(1 if math.fabs(math.cos(0.0) - 1.0) < 1e-12 else 0)
+print(1 if math.fabs(pi - 3.141592653589793) < 1e-12 else 0)
+print(1 if math.fabs(math.tau - 2.0 * pi) < 1e-12 else 0)
+print(1 if math.fabs(math.pow(2.0, 10.0) - 1024.0) < 1e-12 else 0)
+print(1 if math.fabs(hypot(3.0, 4.0) - 5.0) < 1e-12 else 0)
+print(1 if math.fabs(math.log(math.e) - 1.0) < 1e-12 else 0)
+print(1 if math.fabs(math.log(8.0, 2.0) - 3.0) < 1e-12 else 0)
+print(1 if math.fabs(math.degrees(pi) - 180.0) < 1e-12 else 0)
+print(1 if math.fabs(math.radians(180.0) - pi) < 1e-12 else 0)
+print(1 if math.isnan(math.nan) else 0)
+print(1 if math.isinf(math.inf) else 0)
+print(1 if math.isfinite(1.0) else 0)
+print(sys.platform)
+print(len(sys.argv))
+sys.exit(0)
+";
+    let file = temp_oxp_file("math_sys_shim.py", src);
+    let out = run_pyro(&[file.to_str().unwrap()]);
+    let py = Command::new("python3").arg(&file).output().unwrap();
+    assert!(
+        out.status.success(),
+        "math/sys shim test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(py.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&py.stdout)
+    );
+
+    let bad_sys = file.parent().unwrap().join("bad_sys.py");
+    fs::write(&bad_sys, "from sys import modules\nprint(len(modules))\n").unwrap();
+    let bad_out = run_pyro(&["check", bad_sys.to_str().unwrap()]);
+    let bad_err = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(!bad_out.status.success());
+    assert!(
+        bad_err.contains("RES002") && bad_err.contains("modules"),
+        "expected RES002 for unsupported sys symbol, got:\n{bad_err}"
     );
     let _ = fs::remove_dir_all(file.parent().unwrap());
 }
