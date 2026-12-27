@@ -1,10 +1,10 @@
-# Contributing to Oxpy
+# Contributing to pyro
 
-Thank you for contributing to Oxpy. Keep changes minimal, well-tested, and aligned with the invariants below.
+Thank you for contributing to pyro. Keep changes minimal, well-tested, and aligned with the invariants below.
 
 ## Core Rules
 
-- **Zero external dependencies in core crates:** `oxpyc/Cargo.toml` and `oxpy-rt/Cargo.toml` must remain strictly `std`-only (Rust edition 2024). Backend dependencies belong in separate crates such as `oxpy-backend-cranelift`.
+- **Zero external dependencies in core crates:** `oxpyc/Cargo.toml`, `oxpy-rt/Cargo.toml`, and `tools/rpy/Cargo.toml` must remain strictly `std`-only (Rust edition 2024). Backend dependencies belong in separate crates such as `oxpy-backend-cranelift`.
 - **`.py`-only user surface:** CLI help, errors, README, and docs must target `.py` files and project directories only. Internal legacy `.oxp` shims stay quarantined in `examples/legacy/` and `stdlib-oxp/`.
 - **English and ASCII only:** Write all comments, identifiers, docs, commit messages, and CI config in plain English ASCII. Strictly zero emojis anywhere in the repository.
 - **No silent fallbacks:** Unsupported constructs must emit explicit diagnostics (`PAR*`, `RES*`, `VER*`) with accurate spans and never write partial output binaries.
@@ -18,13 +18,8 @@ RUSTFLAGS="-D warnings" cargo test --manifest-path oxpyc/Cargo.toml
 RUSTFLAGS="-D warnings" cargo build --manifest-path oxpyc/Cargo.toml --release
 RUSTFLAGS="-D warnings" cargo test --manifest-path oxpy-rt/Cargo.toml
 RUSTFLAGS="-D warnings" cargo test --manifest-path oxpy-backend-cranelift/Cargo.toml
+RUSTFLAGS="-D warnings" cargo test --manifest-path tools/rpy/Cargo.toml --quiet
 python3 benchmarks/run_benchmarks.py
-```
-
-If `/home/snyder/ideas/rpy` is checked out locally, verify no regressions there as well:
-
-```bash
-RUSTFLAGS="-D warnings" cargo test --manifest-path /home/snyder/ideas/rpy/Cargo.toml --quiet
 ```
 
 ## ASCII and Zero-Emoji Lint
@@ -60,5 +55,5 @@ PY
 - Work on a feature or docs branch off `main`.
 - Keep commits small, focused, and bisectable; verify each commit compiles cleanly.
 - Merge pull requests via merge commit (not squash) so history stays bisect-friendly.
-- Never delete, move, or rewrite published release tags (such as `v0.1.0` at `b212aec`).
+- Never delete, move, or rewrite published release tags (such as `v0.1.0` at `b212aec` or `v0.2.0` at `9aaa866`).
 - Ensure `git status --short` has no stray `.oxpy-cache/`, `.rpybc`, or compiled binaries before pushing.
