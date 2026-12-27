@@ -33,7 +33,7 @@ def describe_border(style: BorderStyle) -> str:
 
 
 def main():
-    frame = Frame.new(80, 24, String("oxpy-shell"))
+    frame = Frame.new(80, 24, String("pyro-shell"))
     print(f"initial: {frame.title} area={frame.area()}")
     frame.resize(120, 40)
     print(f"resized: {frame.title} area={frame.area()}")

@@ -3,14 +3,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn oxpy_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_oxpy"))
+fn pyro_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_pyro"))
 }
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("oxpyc must live inside repo root")
+        .expect("pyroc must live inside repo root")
         .to_path_buf()
 }
 
@@ -19,19 +19,19 @@ fn temp_oxp_file(name: &str, contents: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("oxpy_test_{}_{stamp}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pyro_test_{}_{stamp}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp test dir");
     let path = dir.join(name);
     fs::write(&path, contents).expect("write temp oxp file");
     path
 }
 
-fn run_oxpy(args: &[&str]) -> Output {
-    Command::new(oxpy_bin())
+fn run_pyro(args: &[&str]) -> Output {
+    Command::new(pyro_bin())
         .current_dir(repo_root())
         .args(args)
         .output()
-        .expect("execute oxpy")
+        .expect("execute pyro")
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn rejects_all_forbidden_dynamic_builtins() {
             "def main():\n    x = {name}(\"1 + 1\")\n    print(x)\n"
         );
         let file = temp_oxp_file(&format!("forbid_{name}.oxp"), &src);
-        let out = run_oxpy(&["check", file.to_str().unwrap()]);
+        let out = run_pyro(&["check", file.to_str().unwrap()]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),
@@ -65,7 +65,7 @@ fn runs_hello_frame_and_traits_examples() {
         "examples/legacy/frame.oxp",
         "examples/legacy/traits.oxp",
     ] {
-        let out = run_oxpy(&["run", rel]);
+        let out = run_pyro(&["run", rel]);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -88,7 +88,7 @@ def main():
     print(items[0])
 ";
     let file = temp_oxp_file("infer_mut.oxp", src);
-    let out = run_oxpy(&["run", file.to_str().unwrap()]);
+    let out = run_pyro(&["run", file.to_str().unwrap()]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "expected success, got:\n{stderr}");
@@ -104,7 +104,7 @@ def main():
     print(x)
 ";
     let file = temp_oxp_file("e0308.oxp", src);
-    let out = run_oxpy(&["check", file.to_str().unwrap()]);
+    let out = run_pyro(&["check", file.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(stderr.contains("E0308"), "expected E0308, got:\n{stderr}");
@@ -113,7 +113,7 @@ def main():
         "expected remapped `.oxp` line 2, got:\n{stderr}"
     );
     assert!(
-        !stderr.contains("oxpy_gen_") && !stderr.contains(".oxp.rs"),
+        !stderr.contains("pyro_gen_") && !stderr.contains(".oxp.rs"),
         "leaked generated Rust path in diagnostic:\n{stderr}"
     );
     let _ = fs::remove_dir_all(file.parent().unwrap());
@@ -128,12 +128,12 @@ def main():
     print(x)
 ";
     let file = temp_oxp_file("e0384.oxp", src);
-    let out = run_oxpy(&["check", file.to_str().unwrap()]);
+    let out = run_pyro(&["check", file.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(stderr.contains("E0384"), "expected E0384, got:\n{stderr}");
     assert!(stderr.contains("e0384.oxp:"), "expected `.oxp` path, got:\n{stderr}");
-    assert!(!stderr.contains("oxpy_gen_"));
+    assert!(!stderr.contains("pyro_gen_"));
     let _ = fs::remove_dir_all(file.parent().unwrap());
 }
 
@@ -149,12 +149,12 @@ def main():
     consume(buf)
 ";
     let file = temp_oxp_file("e0382.oxp", src);
-    let out = run_oxpy(&["check", file.to_str().unwrap()]);
+    let out = run_pyro(&["check", file.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(stderr.contains("E0382"), "expected E0382, got:\n{stderr}");
     assert!(stderr.contains("e0382.oxp:"), "expected `.oxp` path, got:\n{stderr}");
-    assert!(!stderr.contains("oxpy_gen_"));
+    assert!(!stderr.contains("pyro_gen_"));
     let _ = fs::remove_dir_all(file.parent().unwrap());
 }
 
@@ -172,7 +172,7 @@ def main():
             print(\"fast\")
 ";
     let file = temp_oxp_file("e0004.oxp", src);
-    let out = run_oxpy(&["check", file.to_str().unwrap()]);
+    let out = run_pyro(&["check", file.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(stderr.contains("E0004"), "expected E0004, got:\n{stderr}");
@@ -189,7 +189,7 @@ def main():
     items.append(1)
 ";
     let f1 = temp_oxp_file("e0596.oxp", e0596_src);
-    let o1 = run_oxpy(&["check", f1.to_str().unwrap()]);
+    let o1 = run_pyro(&["check", f1.to_str().unwrap()]);
     let s1 = String::from_utf8_lossy(&o1.stderr);
     assert!(!o1.status.success() && s1.contains("E0596"), "got:\n{s1}");
     let _ = fs::remove_dir_all(f1.parent().unwrap());
@@ -203,7 +203,7 @@ def main():
     print(r1, r2)
 ";
     let f2 = temp_oxp_file("e0499.oxp", e0499_src);
-    let o2 = run_oxpy(&["check", f2.to_str().unwrap()]);
+    let o2 = run_pyro(&["check", f2.to_str().unwrap()]);
     let s2 = String::from_utf8_lossy(&o2.stderr);
     assert!(!o2.status.success() && s2.contains("E0499"), "got:\n{s2}");
     let _ = fs::remove_dir_all(f2.parent().unwrap());
@@ -217,7 +217,7 @@ def main():
     print(r1, r2)
 ";
     let f3 = temp_oxp_file("e0502.oxp", e0502_src);
-    let o3 = run_oxpy(&["check", f3.to_str().unwrap()]);
+    let o3 = run_pyro(&["check", f3.to_str().unwrap()]);
     let s3 = String::from_utf8_lossy(&o3.stderr);
     assert!(!o3.status.success() && s3.contains("E0502"), "got:\n{s3}");
     let _ = fs::remove_dir_all(f3.parent().unwrap());
@@ -233,20 +233,20 @@ def main():
     print(\"ok\")
 ";
     let file = temp_oxp_file("dead.oxp", src);
-    let out = run_oxpy(&["check", file.to_str().unwrap()]);
+    let out = run_pyro(&["check", file.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "expected check success, got:\n{stderr}");
     assert!(
         stderr.contains("dead_code") && stderr.contains("dead.oxp:"),
         "expected dead_code warning remapped to dead.oxp, got:\n{stderr}"
     );
-    assert!(!stderr.contains("oxpy_gen_"));
+    assert!(!stderr.contains("pyro_gen_"));
     let _ = fs::remove_dir_all(file.parent().unwrap());
 }
 
 #[test]
 fn fmt_check_passes_on_examples_and_stdlib() {
-    let out = run_oxpy(&["fmt", "--check", "examples/legacy", "stdlib-oxp"]);
+    let out = run_pyro(&["fmt", "--check", "examples/legacy", "stdlib-oxp"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "fmt --check failed:\n{stderr}");
 }
@@ -256,7 +256,7 @@ fn emit_rs_and_keep_rs_flags_work() {
     let src = "def main():\n    print(\"hello\")\n";
     let file = temp_oxp_file("flags.oxp", src);
     let out_bin = file.with_extension("");
-    let out = run_oxpy(&[
+    let out = run_pyro(&[
         "build",
         file.to_str().unwrap(),
         "-o",
@@ -278,14 +278,14 @@ fn rejects_circular_oxp_imports() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("oxpy_circ_{}_{stamp}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pyro_circ_{}_{stamp}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let a = dir.join("mod_a.oxp");
     let b = dir.join("mod_b.oxp");
     fs::write(&a, "import mod_b\n\ndef main():\n    print(\"a\")\n").unwrap();
     fs::write(&b, "import mod_a\n\npub def helper() -> int:\n    return 1\n").unwrap();
 
-    let out = run_oxpy(&["check", a.to_str().unwrap()]);
+    let out = run_pyro(&["check", a.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "expected circular import failure");
     assert!(
@@ -296,17 +296,17 @@ fn rejects_circular_oxp_imports() {
 }
 
 #[test]
-fn oxpy_cache_invalidates_on_transitive_dep_and_corruption() {
+fn pyro_cache_invalidates_on_transitive_dep_and_corruption() {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("oxpy_cache_{}_{stamp}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pyro_cache_{}_{stamp}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let dep_b = dir.join("dep_b.oxp");
     let dep_a = dir.join("dep_a.oxp");
     let main_oxp = dir.join("main.oxp");
-    let cache_dir = dir.join(".oxpy-cache");
+    let cache_dir = dir.join(".pyro-cache");
 
     fs::write(&dep_b, "pub def value() -> int:\n    return 10\n").unwrap();
     fs::write(
@@ -320,14 +320,14 @@ fn oxpy_cache_invalidates_on_transitive_dep_and_corruption() {
     )
     .unwrap();
 
-    // First run populates .oxpy-cache/
-    let o1 = run_oxpy(&["run", main_oxp.to_str().unwrap(), "--cache"]);
+    // First run populates .pyro-cache/
+    let o1 = run_pyro(&["run", main_oxp.to_str().unwrap(), "--cache"]);
     assert!(o1.status.success(), "{}", String::from_utf8_lossy(&o1.stderr));
     assert_eq!(String::from_utf8_lossy(&o1.stdout).trim(), "11");
-    assert!(cache_dir.is_dir(), "expected .oxpy-cache dir to be created");
+    assert!(cache_dir.is_dir(), "expected .pyro-cache dir to be created");
 
     // Second run uses cached binary
-    let o2 = run_oxpy(&["run", main_oxp.to_str().unwrap(), "--cache"]);
+    let o2 = run_pyro(&["run", main_oxp.to_str().unwrap(), "--cache"]);
     assert!(o2.status.success(), "{}", String::from_utf8_lossy(&o2.stderr));
     assert_eq!(String::from_utf8_lossy(&o2.stdout).trim(), "11");
 
@@ -337,13 +337,13 @@ fn oxpy_cache_invalidates_on_transitive_dep_and_corruption() {
             fs::write(entry.path(), b"corrupt_meta").unwrap();
         }
     }
-    let o3 = run_oxpy(&["run", main_oxp.to_str().unwrap(), "--cache"]);
+    let o3 = run_pyro(&["run", main_oxp.to_str().unwrap(), "--cache"]);
     assert!(o3.status.success(), "{}", String::from_utf8_lossy(&o3.stderr));
     assert_eq!(String::from_utf8_lossy(&o3.stdout).trim(), "11");
 
     // Modify transitive dependency -> cache must invalidate and rebuild
     fs::write(&dep_b, "pub def value() -> int:\n    return 41\n").unwrap();
-    let o4 = run_oxpy(&["run", main_oxp.to_str().unwrap(), "--cache"]);
+    let o4 = run_pyro(&["run", main_oxp.to_str().unwrap(), "--cache"]);
     assert!(o4.status.success(), "{}", String::from_utf8_lossy(&o4.stderr));
     assert_eq!(String::from_utf8_lossy(&o4.stdout).trim(), "42");
 
@@ -358,7 +358,7 @@ fn oxpy_cache_invalidates_on_transitive_dep_and_corruption() {
             meta_file = Some(entry.path());
         }
     }
-    let o5 = run_oxpy(&["run", main_oxp.to_str().unwrap(), "--cache"]);
+    let o5 = run_pyro(&["run", main_oxp.to_str().unwrap(), "--cache"]);
     assert!(o5.status.success(), "{}", String::from_utf8_lossy(&o5.stderr));
     assert_eq!(String::from_utf8_lossy(&o5.stdout).trim(), "42");
     let rewritten = fs::read(meta_file.unwrap()).unwrap();
@@ -366,7 +366,7 @@ fn oxpy_cache_invalidates_on_transitive_dep_and_corruption() {
     assert_eq!(u32::from_le_bytes(rewritten[7..11].try_into().unwrap()), 2);
 
     // Debug flag produces its own isolated cache entry.
-    let o6 = run_oxpy(&["run", main_oxp.to_str().unwrap(), "--debug", "--cache"]);
+    let o6 = run_pyro(&["run", main_oxp.to_str().unwrap(), "--debug", "--cache"]);
     assert!(o6.status.success(), "{}", String::from_utf8_lossy(&o6.stderr));
     assert_eq!(String::from_utf8_lossy(&o6.stdout).trim(), "42");
     let meta_count = fs::read_dir(&cache_dir)
@@ -385,7 +385,7 @@ fn rejects_forbidden_builtins_in_const_and_fstring() {
         "forbid_const.oxp",
         "const X: int = 1 + eval(\"2\")\n\ndef main():\n    print(X)\n",
     );
-    let o1 = run_oxpy(&["check", f1.to_str().unwrap()]);
+    let o1 = run_pyro(&["check", f1.to_str().unwrap()]);
     let s1 = String::from_utf8_lossy(&o1.stderr);
     assert!(!o1.status.success() && s1.contains("RES001"), "got:\n{s1}");
     let _ = fs::remove_dir_all(f1.parent().unwrap());
@@ -394,20 +394,20 @@ fn rejects_forbidden_builtins_in_const_and_fstring() {
         "forbid_fstr.oxp",
         "def main():\n    print(f\"val={1 + eval('2')}\")\n",
     );
-    let o2 = run_oxpy(&["check", f2.to_str().unwrap()]);
+    let o2 = run_pyro(&["check", f2.to_str().unwrap()]);
     let s2 = String::from_utf8_lossy(&o2.stderr);
     assert!(!o2.status.success() && s2.contains("RES001"), "got:\n{s2}");
     let _ = fs::remove_dir_all(f2.parent().unwrap());
 }
 
 #[test]
-fn oxpy_cache_invalidates_on_rustflags_change() {
+fn pyro_cache_invalidates_on_rustflags_change() {
     let src = "def main():\n    print(7 * 6)\n";
     let file = temp_oxp_file("rf_cache.oxp", src);
-    let cache_dir = file.parent().unwrap().join(".oxpy-cache");
+    let cache_dir = file.parent().unwrap().join(".pyro-cache");
 
     let run_with_flags = |rf: Option<&str>| -> Output {
-        let mut cmd = Command::new(oxpy_bin());
+        let mut cmd = Command::new(pyro_bin());
         cmd.current_dir(repo_root())
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -417,7 +417,7 @@ fn oxpy_cache_invalidates_on_rustflags_change() {
         }
         cmd.args(["run", file.to_str().unwrap(), "--cache"])
             .output()
-            .expect("execute oxpy with RUSTFLAGS")
+            .expect("execute pyro with RUSTFLAGS")
     };
 
     let read_tc_hash = || -> u64 {
@@ -427,7 +427,7 @@ fn oxpy_cache_invalidates_on_rustflags_change() {
                 return u64::from_le_bytes(bytes[19..27].try_into().unwrap());
             }
         }
-        panic!("expected .meta file in .oxpy-cache");
+        panic!("expected .meta file in .pyro-cache");
     };
 
     let o1 = run_with_flags(None);
@@ -450,20 +450,20 @@ fn oxpy_cache_invalidates_on_rustflags_change() {
 
 #[test]
 fn shared_contract_exposes_verifier_and_cache_constants() {
-    assert_eq!(oxpyc::ir_verify::VERIFIER_CONTRACT_VERSION, 1);
-    assert_eq!(oxpyc::cache::CACHE_FORMAT_VERSION, 2);
-    assert!(oxpyc::resolver::FORBIDDEN_BUILTINS.contains(&"eval"));
-    assert!(oxpyc::resolver::FORBIDDEN_BUILTINS.contains(&"locals"));
+    assert_eq!(pyroc::ir_verify::VERIFIER_CONTRACT_VERSION, 1);
+    assert_eq!(pyroc::cache::CACHE_FORMAT_VERSION, 2);
+    assert!(pyroc::resolver::FORBIDDEN_BUILTINS.contains(&"eval"));
+    assert!(pyroc::resolver::FORBIDDEN_BUILTINS.contains(&"locals"));
 
-    let s1 = oxpyc::cache::toolchain_fingerprint_with_backend(
-        oxpyc::cache::BackendKind::RustcStage1,
+    let s1 = pyroc::cache::toolchain_fingerprint_with_backend(
+        pyroc::cache::BackendKind::RustcStage1,
         None,
         None,
         Some("x86_64-unknown-linux-gnu"),
         Some("baseline"),
     );
-    let s2 = oxpyc::cache::toolchain_fingerprint_with_backend(
-        oxpyc::cache::BackendKind::CraneliftStage2,
+    let s2 = pyroc::cache::toolchain_fingerprint_with_backend(
+        pyroc::cache::BackendKind::CraneliftStage2,
         None,
         None,
         Some("x86_64-unknown-linux-gnu"),
@@ -474,7 +474,7 @@ fn shared_contract_exposes_verifier_and_cache_constants() {
 
 #[test]
 fn frame_parse_and_workers_compile_and_run_cleanly() {
-    let fp = run_oxpy(&["run", "benchmarks/frame_parse.oxp"]);
+    let fp = run_pyro(&["run", "benchmarks/frame_parse.oxp"]);
     assert!(
         fp.status.success(),
         "frame_parse failed:\n{}",
@@ -482,7 +482,7 @@ fn frame_parse_and_workers_compile_and_run_cleanly() {
     );
     assert!(!String::from_utf8_lossy(&fp.stdout).trim().is_empty());
 
-    let wk = run_oxpy(&["run", "benchmarks/workers.oxp"]);
+    let wk = run_pyro(&["run", "benchmarks/workers.oxp"]);
     assert!(
         wk.status.success(),
         "workers failed:\n{}",
@@ -523,7 +523,7 @@ def main():
     print(bump(acc))
 ";
     let file = temp_oxp_file("closure_trait_enum.oxp", src);
-    let out = run_oxpy(&["run", file.to_str().unwrap()]);
+    let out = run_pyro(&["run", file.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "expected success, got:\n{stderr}");
     // Verify exact value: sum(i + len(f"item-{i}") for i in 0..500) + 10
@@ -539,7 +539,7 @@ fn py_subset_and_local_import_match_python3() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("oxpy_py_sub_{}_{stamp}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pyro_py_sub_{}_{stamp}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp py dir");
 
     let helper_py = dir.join("helper.py");
@@ -583,11 +583,11 @@ if __name__ == \"__main__\":
     )
     .expect("write main.py");
 
-    let oxpy_out = run_oxpy(&["run", main_py.to_str().unwrap(), "--cache"]);
+    let pyro_out = run_pyro(&["run", main_py.to_str().unwrap(), "--cache"]);
     assert!(
-        oxpy_out.status.success(),
-        "oxpy run main.py failed:\n{}",
-        String::from_utf8_lossy(&oxpy_out.stderr)
+        pyro_out.status.success(),
+        "pyro run main.py failed:\n{}",
+        String::from_utf8_lossy(&pyro_out.stderr)
     );
     let py_out = Command::new("python3")
         .arg(&main_py)
@@ -599,17 +599,17 @@ if __name__ == \"__main__\":
         String::from_utf8_lossy(&py_out.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&oxpy_out.stdout).trim(),
+        String::from_utf8_lossy(&pyro_out.stdout).trim(),
         String::from_utf8_lossy(&py_out.stdout).trim()
     );
-    assert_eq!(String::from_utf8_lossy(&oxpy_out.stdout).trim(), "52");
+    assert_eq!(String::from_utf8_lossy(&pyro_out.stdout).trim(), "52");
 
     // Also verify existing benchmark .py entrypoints that stay inside the typed subset.
-    let fib_oxpy = run_oxpy(&["run", "benchmarks/fib.py"]);
+    let fib_pyro = run_pyro(&["run", "benchmarks/fib.py"]);
     assert!(
-        fib_oxpy.status.success(),
-        "oxpy run benchmarks/fib.py failed:\n{}",
-        String::from_utf8_lossy(&fib_oxpy.stderr)
+        fib_pyro.status.success(),
+        "pyro run benchmarks/fib.py failed:\n{}",
+        String::from_utf8_lossy(&fib_pyro.stderr)
     );
     let fib_py = Command::new("python3")
         .current_dir(repo_root())
@@ -618,15 +618,15 @@ if __name__ == \"__main__\":
         .expect("run python3 benchmarks/fib.py");
     assert!(fib_py.status.success());
     assert_eq!(
-        String::from_utf8_lossy(&fib_oxpy.stdout).trim(),
+        String::from_utf8_lossy(&fib_pyro.stdout).trim(),
         String::from_utf8_lossy(&fib_py.stdout).trim()
     );
 
-    let startup_oxpy = run_oxpy(&["run", "benchmarks/startup.py"]);
+    let startup_pyro = run_pyro(&["run", "benchmarks/startup.py"]);
     assert!(
-        startup_oxpy.status.success(),
-        "oxpy run benchmarks/startup.py failed:\n{}",
-        String::from_utf8_lossy(&startup_oxpy.stderr)
+        startup_pyro.status.success(),
+        "pyro run benchmarks/startup.py failed:\n{}",
+        String::from_utf8_lossy(&startup_pyro.stderr)
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -635,26 +635,26 @@ if __name__ == \"__main__\":
 #[test]
 fn py_source_kind_cache_and_extension_rejection() {
     assert_eq!(
-        oxpyc::cache::SourceKind::from_path(Path::new("a.oxp")).unwrap(),
-        oxpyc::cache::SourceKind::Oxp
+        pyroc::cache::SourceKind::from_path(Path::new("a.oxp")).unwrap(),
+        pyroc::cache::SourceKind::Oxp
     );
     assert_eq!(
-        oxpyc::cache::SourceKind::from_path(Path::new("a.py")).unwrap(),
-        oxpyc::cache::SourceKind::Py
+        pyroc::cache::SourceKind::from_path(Path::new("a.py")).unwrap(),
+        pyroc::cache::SourceKind::Py
     );
-    assert!(oxpyc::cache::SourceKind::from_path(Path::new("a.txt")).is_err());
+    assert!(pyroc::cache::SourceKind::from_path(Path::new("a.txt")).is_err());
 
-    let h_oxp = oxpyc::cache::toolchain_fingerprint_with_source_kind(
-        oxpyc::cache::BackendKind::RustcStage1,
-        oxpyc::cache::SourceKind::Oxp,
+    let h_oxp = pyroc::cache::toolchain_fingerprint_with_source_kind(
+        pyroc::cache::BackendKind::RustcStage1,
+        pyroc::cache::SourceKind::Oxp,
         None,
         None,
         Some("x86_64-unknown-linux-gnu"),
         None,
     );
-    let h_py = oxpyc::cache::toolchain_fingerprint_with_source_kind(
-        oxpyc::cache::BackendKind::RustcStage1,
-        oxpyc::cache::SourceKind::Py,
+    let h_py = pyroc::cache::toolchain_fingerprint_with_source_kind(
+        pyroc::cache::BackendKind::RustcStage1,
+        pyroc::cache::SourceKind::Py,
         None,
         None,
         Some("x86_64-unknown-linux-gnu"),
@@ -663,7 +663,7 @@ fn py_source_kind_cache_and_extension_rejection() {
     assert_ne!(h_oxp, h_py);
 
     let bad = temp_oxp_file("notes.txt", "def main():\n    pass\n");
-    let out = run_oxpy(&["check", bad.to_str().unwrap()]);
+    let out = run_pyro(&["check", bad.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(
@@ -746,7 +746,7 @@ fn py_rejects_dynamic_constructs_with_spans() {
 
     for (name, src, code, span) in cases {
         let file = temp_oxp_file(name, src);
-        let out = run_oxpy(&["check", file.to_str().unwrap()]);
+        let out = run_pyro(&["check", file.to_str().unwrap()]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),
@@ -764,12 +764,12 @@ fn py_rejects_dynamic_constructs_with_spans() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("oxpy_py_mp_{}_{stamp}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pyro_py_mp_{}_{stamp}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp monkey-patch dir");
     fs::write(dir.join("helper.py"), "def ok() -> int:\n    return 1\n").unwrap();
     let entry = dir.join("main.py");
     fs::write(&entry, "import helper\n\ndef main():\n    helper.foo = 1\n").unwrap();
-    let out = run_oxpy(&["check", entry.to_str().unwrap()]);
+    let out = run_pyro(&["check", entry.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(
@@ -785,7 +785,7 @@ fn py_build_standalone_executable_matches_python3() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("oxpy_py_bin_{}_{stamp}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pyro_py_bin_{}_{stamp}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp py bin dir");
 
     let app_py = dir.join("app.py");
@@ -822,7 +822,7 @@ if __name__ == \"__main__\":
     fs::write(&app_py, app_src).expect("write app.py");
 
     let out_bin = dir.join("app_bin");
-    let build_out = run_oxpy(&[
+    let build_out = run_pyro(&[
         "build",
         app_py.to_str().unwrap(),
         "-o",
@@ -830,7 +830,7 @@ if __name__ == \"__main__\":
     ]);
     assert!(
         build_out.status.success(),
-        "oxpy build app.py failed:\n{}",
+        "pyro build app.py failed:\n{}",
         String::from_utf8_lossy(&build_out.stderr)
     );
     assert!(out_bin.is_file(), "expected standalone binary to be created");
@@ -861,14 +861,14 @@ if __name__ == \"__main__\":
     assert_eq!(native_stdout.trim(), "total=75 head=15 n=4");
 
     // Verify omitting `-o` defaults to `./<stem>` in the working directory.
-    let default_build = Command::new(oxpy_bin())
+    let default_build = Command::new(pyro_bin())
         .current_dir(&dir)
         .args(["build", app_py.to_str().unwrap()])
         .output()
-        .expect("run default oxpy build");
+        .expect("run default pyro build");
     assert!(
         default_build.status.success(),
-        "default oxpy build failed:\n{}",
+        "default pyro build failed:\n{}",
         String::from_utf8_lossy(&default_build.stderr)
     );
     let default_bin = dir.join("app");
@@ -882,11 +882,11 @@ if __name__ == \"__main__\":
         py_stdout.trim()
     );
 
-    // Verify `oxpy run app.py --cache` produces the same output cleanly.
-    let run_cached = run_oxpy(&["run", app_py.to_str().unwrap(), "--cache"]);
+    // Verify `pyro run app.py --cache` produces the same output cleanly.
+    let run_cached = run_pyro(&["run", app_py.to_str().unwrap(), "--cache"]);
     assert!(
         run_cached.status.success(),
-        "oxpy run --cache failed:\n{}",
+        "pyro run --cache failed:\n{}",
         String::from_utf8_lossy(&run_cached.stderr)
     );
     assert_eq!(
@@ -927,7 +927,7 @@ fn py_dynamic_build_fails_without_partial_binary() {
         let file = temp_oxp_file(name, src);
         let dir = file.parent().unwrap();
         let out_bin = dir.join("should_not_exist");
-        let out = run_oxpy(&[
+        let out = run_pyro(&[
             "build",
             file.to_str().unwrap(),
             "-o",
@@ -944,8 +944,8 @@ fn py_dynamic_build_fails_without_partial_binary() {
         );
         if suggest_interp {
             assert!(
-                stderr.contains("rpy") && stderr.contains("python3"),
-                "{name}: expected rpy/python3 suggestion, got:\n{stderr}"
+                stderr.contains("pyro") && stderr.contains("python3"),
+                "{name}: expected pyro/python3 suggestion, got:\n{stderr}"
             );
         }
         assert!(
@@ -986,7 +986,7 @@ fn py_rejects_usize_i64_mismatch_before_rustc() {
         let file = temp_oxp_file(name, src);
         let dir = file.parent().unwrap();
         let out_bin = dir.join("no_bin");
-        let out = run_oxpy(&[
+        let out = run_pyro(&[
             "build",
             file.to_str().unwrap(),
             "-o",
@@ -1009,7 +1009,7 @@ fn py_rejects_usize_i64_mismatch_before_rustc() {
 
 #[test]
 fn stage2_contract_reexports_are_accessible_at_crate_root() {
-    use oxpyc::{
+    use pyroc::{
         BackendKind, CACHE_FORMAT_VERSION, SourceKind, SourceMap, VERIFIER_CONTRACT_VERSION,
         toolchain_fingerprint_with_backend, verify_program,
     };
@@ -1029,7 +1029,7 @@ fn stage2_contract_reexports_are_accessible_at_crate_root() {
     assert_ne!(fp, 0);
 
     let mut sm = SourceMap::new();
-    let ir = oxpyc::resolver::resolve_program(
+    let ir = pyroc::resolver::resolve_program(
         Path::new("contract.py"),
         "def main():\n    pass\n".to_string(),
         &mut sm,
@@ -1053,11 +1053,11 @@ if __name__ == \"__main__\":
     main()
 ";
     let file = temp_oxp_file("py_dict_fstr.py", src);
-    let oxpy_out = run_oxpy(&["run", file.to_str().unwrap()]);
+    let pyro_out = run_pyro(&["run", file.to_str().unwrap()]);
     assert!(
-        oxpy_out.status.success(),
+        pyro_out.status.success(),
         "py_dict_fstr failed:\n{}",
-        String::from_utf8_lossy(&oxpy_out.stderr)
+        String::from_utf8_lossy(&pyro_out.stderr)
     );
     let py_out = Command::new("python3")
         .arg(&file)
@@ -1065,11 +1065,11 @@ if __name__ == \"__main__\":
         .expect("run python3 on py_dict_fstr.py");
     assert!(py_out.status.success());
     assert_eq!(
-        String::from_utf8_lossy(&oxpy_out.stdout).trim(),
+        String::from_utf8_lossy(&pyro_out.stdout).trim(),
         String::from_utf8_lossy(&py_out.stdout).trim()
     );
     assert_eq!(
-        String::from_utf8_lossy(&oxpy_out.stdout).trim(),
+        String::from_utf8_lossy(&pyro_out.stdout).trim(),
         "a=11 b=40 n=2"
     );
     let _ = fs::remove_dir_all(file.parent().unwrap());
@@ -1082,7 +1082,7 @@ def main():
         print(1)
 ";
     let cmp_file = temp_oxp_file("py_len_cmp.py", cmp_src);
-    let cmp_out = run_oxpy(&["check", cmp_file.to_str().unwrap()]);
+    let cmp_out = run_pyro(&["check", cmp_file.to_str().unwrap()]);
     let cmp_stderr = String::from_utf8_lossy(&cmp_out.stderr);
     assert!(!cmp_out.status.success());
     assert!(
@@ -1117,7 +1117,7 @@ fn py_main_guard_rejects_invalid_forms_with_par010() {
         let file = temp_oxp_file(name, src);
         let dir = file.parent().unwrap();
         let out_bin = dir.join("no_guard_bin");
-        let out = run_oxpy(&[
+        let out = run_pyro(&[
             "build",
             file.to_str().unwrap(),
             "-o",
@@ -1136,13 +1136,13 @@ fn py_main_guard_rejects_invalid_forms_with_par010() {
 
 #[test]
 fn cli_help_and_errors_are_py_only() {
-    let help = run_oxpy(&["--help"]);
+    let help = run_pyro(&["--help"]);
     assert!(help.status.success());
     let help_out = String::from_utf8_lossy(&help.stdout);
     assert!(help_out.contains("<entry.py|project_dir>"), "got:\n{help_out}");
     assert!(!help_out.contains(".oxp"), "help should not advertise .oxp:\n{help_out}");
 
-    let missing = run_oxpy(&["build"]);
+    let missing = run_pyro(&["build"]);
     assert!(!missing.status.success());
     let missing_err = String::from_utf8_lossy(&missing.stderr);
     assert!(missing_err.contains(".py"), "got:\n{missing_err}");
@@ -1155,7 +1155,7 @@ fn py_multifile_project_build_and_parity() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("oxpy_proj_{}_{stamp}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("pyro_proj_{}_{stamp}", std::process::id()));
     let pkg = root.join("pkg");
     fs::create_dir_all(&pkg).expect("create project package dir");
 
@@ -1198,7 +1198,7 @@ if __name__ == \"__main__\":
     .expect("write main.py");
 
     let out_bin = root.join("proj_bin");
-    let build_out = run_oxpy(&[
+    let build_out = run_pyro(&[
         "build",
         root.to_str().unwrap(),
         "-o",
@@ -1233,11 +1233,11 @@ if __name__ == \"__main__\":
     assert_eq!(String::from_utf8_lossy(&native_out.stdout).trim(), "27");
 
     // Default output binary name when `-o` is omitted must be `./<dir_name>`.
-    let out_cwd = std::env::temp_dir().join(format!("oxpy_proj_out_{}_{stamp}", std::process::id()));
+    let out_cwd = std::env::temp_dir().join(format!("pyro_proj_out_{}_{stamp}", std::process::id()));
     fs::create_dir_all(&out_cwd).expect("create output cwd");
     let dir_name = root.file_name().unwrap().to_str().unwrap();
     let default_bin = out_cwd.join(dir_name);
-    let default_build = Command::new(oxpy_bin())
+    let default_build = Command::new(pyro_bin())
         .current_dir(&out_cwd)
         .args(["build", root.to_str().unwrap()])
         .output()
@@ -1251,7 +1251,7 @@ if __name__ == \"__main__\":
     let _ = fs::remove_dir_all(&out_cwd);
 
     // Building from the project's parent without `-o` must report the directory collision clearly.
-    let collide = Command::new(oxpy_bin())
+    let collide = Command::new(pyro_bin())
         .current_dir(root.parent().unwrap())
         .args(["build", root.to_str().unwrap()])
         .output()
@@ -1263,13 +1263,13 @@ if __name__ == \"__main__\":
         "unexpected collision error:\n{collide_err}"
     );
 
-    // Editing transitive relative module `pkg/math_ops.py` must invalidate `.oxpy-cache/`.
+    // Editing transitive relative module `pkg/math_ops.py` must invalidate `.pyro-cache/`.
     fs::write(
         &math_ops_py,
         "def bump(v: int) -> int:\n    return v + 10\n",
     )
     .unwrap();
-    let rebuilt = run_oxpy(&["run", root.to_str().unwrap(), "--cache"]);
+    let rebuilt = run_pyro(&["run", root.to_str().unwrap(), "--cache"]);
     assert!(
         rebuilt.status.success(),
         "cached rebuild failed:\n{}",
@@ -1286,7 +1286,7 @@ fn py_compat_mode_reports_mixed_project_without_binary() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("oxpy_compat_{}_{stamp}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("pyro_compat_{}_{stamp}", std::process::id()));
     fs::create_dir_all(&root).expect("create compat project dir");
 
     fs::write(
@@ -1301,7 +1301,7 @@ fn py_compat_mode_reports_mixed_project_without_binary() {
     .unwrap();
 
     let out_bin = root.join("should_not_exist");
-    let out = run_oxpy(&[
+    let out = run_pyro(&[
         "build",
         root.to_str().unwrap(),
         "--compat",
@@ -1315,13 +1315,13 @@ fn py_compat_mode_reports_mixed_project_without_binary() {
             && stderr.contains("RES001")
             && stderr.contains("RES012")
             && stderr.contains("dyn_helper.py:2:12")
-            && stderr.contains("rpy")
+            && stderr.contains("pyro")
             && stderr.contains("python3"),
         "unexpected compat report:\n{stderr}"
     );
     assert!(!out_bin.exists(), "compat failure must not write a partial binary");
 
-    let fb = run_oxpy(&["check", root.to_str().unwrap(), "--fallback"]);
+    let fb = run_pyro(&["check", root.to_str().unwrap(), "--fallback"]);
     assert!(!fb.status.success());
     assert!(String::from_utf8_lossy(&fb.stderr).contains("compatibility report"));
 
@@ -1330,10 +1330,10 @@ fn py_compat_mode_reports_mixed_project_without_binary() {
 
 #[test]
 fn py_compat_dedups_res001_and_hints_stdlib_imports() {
-    assert!(oxpyc::resolver::stdlib_import_hint("os").is_some());
-    assert!(oxpyc::resolver::stdlib_import_hint("sys").is_some());
-    assert!(oxpyc::resolver::stdlib_import_hint("json").is_some());
-    assert!(oxpyc::resolver::stdlib_import_hint("my_local_mod").is_none());
+    assert!(pyroc::resolver::stdlib_import_hint("os").is_some());
+    assert!(pyroc::resolver::stdlib_import_hint("sys").is_some());
+    assert!(pyroc::resolver::stdlib_import_hint("json").is_some());
+    assert!(pyroc::resolver::stdlib_import_hint("my_local_mod").is_none());
 
     let src = "\
 import os
@@ -1351,7 +1351,7 @@ if __name__ == \"__main__\":
     let dir = file.parent().unwrap();
     let out_bin = dir.join("no_cli_bin");
 
-    let out = run_oxpy(&[
+    let out = run_pyro(&[
         "run",
         file.to_str().unwrap(),
         "--compat",
@@ -1391,7 +1391,7 @@ fn py_math_shim_and_package_container_return_match_python3() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("oxpy_math_pkg_{}_{stamp}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("pyro_math_pkg_{}_{stamp}", std::process::id()));
     let pkg = root.join("stats");
     fs::create_dir_all(&pkg).expect("create stats pkg");
 
@@ -1428,10 +1428,10 @@ if __name__ == \"__main__\":
     )
     .expect("write main.py");
 
-    let ox_out = run_oxpy(&["run", root.to_str().unwrap()]);
+    let ox_out = run_pyro(&["run", root.to_str().unwrap()]);
     assert!(
         ox_out.status.success(),
-        "oxpy run failed:\n{}",
+        "pyro run failed:\n{}",
         String::from_utf8_lossy(&ox_out.stderr)
     );
     let py_out = Command::new("python3")
@@ -1452,7 +1452,7 @@ if __name__ == \"__main__\":
     // Unsupported math symbol must still fail loudly with RES002.
     let bad_math = root.join("bad_math.py");
     fs::write(&bad_math, "from math import sin\n\ndef main():\n    print(sin(1.0))\n").unwrap();
-    let bad_out = run_oxpy(&["check", bad_math.to_str().unwrap()]);
+    let bad_out = run_pyro(&["check", bad_math.to_str().unwrap()]);
     let bad_err = String::from_utf8_lossy(&bad_out.stderr);
     assert!(!bad_out.status.success());
     assert!(
@@ -1469,7 +1469,7 @@ fn py_math_shim_edge_cases_and_guards() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("oxpy_math_edge_{}_{stamp}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("pyro_math_edge_{}_{stamp}", std::process::id()));
     fs::create_dir_all(&root).expect("create math edge dir");
 
     // 1. IEEE 754 and exact i64-boundary cases that match python3.
@@ -1507,10 +1507,10 @@ if __name__ == \"__main__\":
     )
     .expect("write edge_parity.py");
 
-    let ox_out = run_oxpy(&["run", parity_py.to_str().unwrap()]);
+    let ox_out = run_pyro(&["run", parity_py.to_str().unwrap()]);
     assert!(
         ox_out.status.success(),
-        "oxpy edge_parity failed:\n{}",
+        "pyro edge_parity failed:\n{}",
         String::from_utf8_lossy(&ox_out.stderr)
     );
     let ox_stdout = String::from_utf8_lossy(&ox_out.stdout);
@@ -1592,7 +1592,7 @@ print(math.trunc(-9223372036854775808.0))
             format!("import math\n\ndef main():\n    print({expr})\n\nif __name__ == \"__main__\":\n    main()\n"),
         )
         .unwrap();
-        let out = run_oxpy(&["run", case_py.to_str().unwrap()]);
+        let out = run_pyro(&["run", case_py.to_str().unwrap()]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),

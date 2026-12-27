@@ -1,7 +1,7 @@
 import math
 
 def greet(name: str) -> str:
-    return f"hello from oxpy, {name}"
+    return f"hello from pyro, {name}"
 
 
 def maybe_label(flag: bool) -> str?:

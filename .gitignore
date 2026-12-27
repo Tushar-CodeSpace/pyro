@@ -1,14 +1,14 @@
 # Build artifacts
 /target/
-/oxpyc/target/
-/oxpy-rt/target/
-/oxpy-backend-cranelift/target/
+/pyroc/target/
+/pyro-rt/target/
+/pyro-backend-cranelift/target/
 /build/
 *.rs.gen
 *.oxp.rs
 *.oxp.bin
-*.rpybc
-.oxpy-cache/
+*.pyrobc
+.pyro-cache/
 
 # Benchmark outputs
 /benchmarks/results/

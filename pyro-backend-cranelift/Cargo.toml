@@ -1,0 +1,15 @@
+[package]
+name = "pyro-backend-cranelift"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Tushar-CodeSpace/pyro"
+description = "Minimal Stage-2 Cranelift JIT lowering slice for Pyro"
+
+[dependencies]
+pyroc = { path = "../pyroc" }
+pyro-rt = { path = "../pyro-rt" }
+cranelift-codegen = "0.139.1"
+cranelift-frontend = "0.139.1"
+cranelift-jit = "0.139.1"
+cranelift-module = "0.139.1"

@@ -5,15 +5,15 @@ This guide walks through building your first standalone executable, compiling a 
 ## 1. Build the Compiler
 
 ```bash
-cargo build --manifest-path oxpyc/Cargo.toml --release
+cargo build --manifest-path pyroc/Cargo.toml --release
 ```
 
-The Stage-1 binary is currently emitted at `oxpyc/target/release/oxpy` (internal crate name unchanged). Commands below assume it is on your `PATH` as `pyro` (via symlink or alias, or invoke `./oxpyc/target/release/oxpy` directly).
+The Stage-1 binary is emitted at `pyroc/target/release/pyro`. Commands below assume it is on your `PATH` (or invoked as `./pyroc/target/release/pyro`).
 
 To also build the bundled dynamic Python 3 subset interpreter:
 
 ```bash
-cargo build --manifest-path tools/rpy/Cargo.toml --release
+cargo build --manifest-path tools/pyro-interp/Cargo.toml --release
 ```
 
 ## 2. Your First Executable
@@ -91,7 +91,7 @@ pyro run examples/project_demo --cache
 
 When `-o` is omitted for a project directory, `pyro` defaults to `./<dir_name>`. If you run `pyro build my_project` from right outside `my_project/`, `pyro` detects the directory collision and asks you to pass `-o <out_bin>`.
 
-Every imported `.py` module (including `__init__.py`) is tracked in `.oxpy-cache/` v2 by canonical path and content hash. Editing a nested helper automatically invalidates the cached binary.
+Every imported `.py` module (including `__init__.py`) is tracked in `.pyro-cache/` v2 by canonical path and content hash. Editing a nested helper automatically invalidates the cached binary.
 
 ## 4. Inspecting Existing Projects with `--compat` / `--fallback`
 
@@ -102,10 +102,10 @@ pyro check path/to/project --compat
 pyro build path/to/project --compat -o out_bin
 ```
 
-Instead of stopping early or silently falling back to CPython, `--compat` prints a structured compatibility report listing every blocking diagnostic with exact `file:line:col` spans, diagnostic codes, and guidance on whether to refactor to the static subset or run with `tools/rpy` or `python3`. No partial native binary is written.
+Instead of stopping early or silently falling back to CPython, `--compat` prints a structured compatibility report listing every blocking diagnostic with exact `file:line:col` spans, diagnostic codes, and guidance on whether to refactor to the static subset or run with `tools/pyro-interp` or `python3`. No partial native binary is written.
 
 ## 5. Next Steps
 
 - Read the [Language Guide](language-guide.md) to learn the exact static rules and known divergences.
 - Look up error codes in the [Diagnostics Reference](diagnostics.md).
-- Explore [Architecture](architecture.md) for details on `oxpy-rt`, `oxpy-backend-cranelift`, and `.oxpy-cache/` v2.
+- Explore [Architecture](architecture.md) for details on `pyro-rt`, `pyro-backend-cranelift`, and `.pyro-cache/` v2.

@@ -15,11 +15,11 @@
 
 - **Cause:** Use of `eval`, `exec`, `getattr`, `setattr`, `delattr`, `globals`, or `locals`, including inside `const` expressions or f-strings.
 - **Deduplication:** Resolver diagnostics are deduplicated by `(code, span, message)`, so a direct call such as `eval(arg)` emits a single `RES001` entry rather than duplicating across `Expr::Call` and its child `Expr::Ident` callee.
-- **Fix:** Replace dynamic evaluation/reflection with static control flow and typed lookups. If dynamic execution is required, run the script with `rpy` or `python3`.
+- **Fix:** Replace dynamic evaluation/reflection with static control flow and typed lookups. If dynamic execution is required, run the script with `pyro` or `python3`.
 
 ### `RES002` - Module Not Found
 
-- **Cause:** An imported module or relative target does not resolve to a `.py` file or package `__init__.py`. For common CPython stdlib modules (`os`, `sys`, `json`, `re`, `pathlib`), Oxpy emits targeted guidance explaining that the module is not yet mapped (with no silent CPython fallback). For `math` in `.py` mode, `{floor, ceil, trunc, sqrt, fabs}` are supported natively; any other symbol fails with `RES002`.
+- **Cause:** An imported module or relative target does not resolve to a `.py` file or package `__init__.py`. For common CPython stdlib modules (`os`, `sys`, `json`, `re`, `pathlib`), Pyro emits targeted guidance explaining that the module is not yet mapped (with no silent CPython fallback). For `math` in `.py` mode, `{floor, ceil, trunc, sqrt, fabs}` are supported natively; any other symbol fails with `RES002`.
 - **Fix:** Confirm the file path relative to the importing package or project root, ensure `__init__.py` exists for package imports, or run stdlib-dependent utilities with `python3`.
 
 ### `RES003` - Failed to Read Module
@@ -40,7 +40,7 @@
 ### `RES011` - Forbidden Dynamic Helper or Monkey-Patching
 
 - **Cause:** A call to `__import__`, `vars`, `dir`, `compile`, or `breakpoint`, or assigning an attribute onto an imported module or declared type (for example `helper.foo = 1`).
-- **Fix:** Remove runtime reflection or dynamic attribute mutation. For dynamic Python behavior, run with `rpy` or `python3`.
+- **Fix:** Remove runtime reflection or dynamic attribute mutation. For dynamic Python behavior, run with `pyro` or `python3`.
 
 ### `RES012` - Missing Parameter Type Annotation
 
@@ -54,7 +54,7 @@
 
 ## IR Verifier Diagnostics
 
-The structural verifier (`oxpyc::verify_program`, contract version `1`) runs after resolution and before any backend lowering.
+The structural verifier (`pyroc::verify_program`, contract version `1`) runs after resolution and before any backend lowering.
 
 | Code | Invariant |
 | :--- | :--- |
@@ -67,7 +67,7 @@ The structural verifier (`oxpyc::verify_program`, contract version `1`) runs aft
 
 ## Remapped `rustc` Diagnostics
 
-When `oxpyc` invokes `rustc --error-format=json`, diagnostics are remapped back to `.py` coordinates without leaking generated `.rs` paths:
+When `pyroc` invokes `rustc --error-format=json`, diagnostics are remapped back to `.py` coordinates without leaking generated `.rs` paths:
 
 - `E0308` - Static type mismatch (zero implicit coercion)
 - `E0382` - Use after move (common when reading `len(nums)` after `for x in nums:`)
