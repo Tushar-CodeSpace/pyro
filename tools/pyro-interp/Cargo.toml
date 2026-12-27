@@ -1,0 +1,13 @@
+[package]
+name = "pyro-interp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Tushar-CodeSpace/pyro"
+description = "A standalone, zero-dependency Python 3 subset interpreter in Rust"
+
+[[bin]]
+name = "pyro-interp"
+path = "src/main.rs"
+
+[dependencies]

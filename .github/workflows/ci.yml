@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches: [main, master]
-    tags: ["v*", "oxpyc-v*", "rpy-v*"]
+    tags: ["v*", "pyroc-v*", "pyro-v*"]
   pull_request:
   workflow_dispatch:
 
@@ -30,7 +30,7 @@ jobs:
           import pathlib, sys
           root = pathlib.Path(".")
           skip_dirs = {".git", "target", "vendor", "__pycache__", "results"}
-          skip_suffix = {".pyc", ".rpybc", ".bin", ".rmeta"}
+          skip_suffix = {".pyc", ".pyrobc", ".bin", ".rmeta"}
           bad = []
           for p in sorted(root.rglob("*")):
               if not p.is_file():
@@ -53,30 +53,22 @@ jobs:
           print("ASCII lint passed.")
           PY
 
-      - name: Test and build oxpyc
-        working-directory: oxpyc
+      - name: Test and build pyroc
+        working-directory: pyroc
         run: |
           cargo test
           cargo build --release
 
-      - name: Test and build rpy (if present)
+      - name: Test and build pyro-interp
+        working-directory: tools/pyro-interp
         run: |
-          if [ -f tools/rpy/Cargo.toml ]; then
-            cd tools/rpy
-            cargo test
-            cargo build --release
-          elif [ -f rpy/Cargo.toml ]; then
-            cd rpy
-            cargo test
-            cargo build --release
-          else
-            echo "rpy not present in this checkout; skipping."
-          fi
+          cargo test
+          cargo build --release
 
       - name: Differential benchmark smoke check
         env:
-          OXPY_BENCH_WARMUP: "1"
-          OXPY_BENCH_RUNS: "3"
+          PYRO_BENCH_WARMUP: "1"
+          PYRO_BENCH_RUNS: "3"
         run: python3 benchmarks/run_benchmarks.py
 
   stage2:
@@ -101,7 +93,7 @@ jobs:
             echo "run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --name-only "$BASE" HEAD | grep -qE '^(oxpy-rt/|oxpy-backend-cranelift/)'; then
+          if git diff --name-only "$BASE" HEAD | grep -qE '^(pyro-rt/|pyro-backend-cranelift/)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -117,13 +109,13 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build release oxpyc for Stage-2 parity
+      - name: Build release pyroc for Stage-2 parity
         if: steps.changes.outputs.run == 'true'
-        working-directory: oxpyc
+        working-directory: pyroc
         run: cargo build --release
 
-      - name: Test oxpy-rt and oxpy-backend-cranelift
+      - name: Test pyro-rt and pyro-backend-cranelift
         if: steps.changes.outputs.run == 'true'
         run: |
-          cargo test --manifest-path oxpy-rt/Cargo.toml
-          cargo test --manifest-path oxpy-backend-cranelift/Cargo.toml
+          cargo test --manifest-path pyro-rt/Cargo.toml
+          cargo test --manifest-path pyro-backend-cranelift/Cargo.toml

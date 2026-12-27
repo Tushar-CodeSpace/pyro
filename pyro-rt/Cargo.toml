@@ -1,0 +1,9 @@
+[package]
+name = "pyro-rt"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Tushar-CodeSpace/pyro"
+description = "Minimal std-only C-ABI runtime helpers for Stage-2 Pyro backends"
+
+# Zero external dependencies (std only).
