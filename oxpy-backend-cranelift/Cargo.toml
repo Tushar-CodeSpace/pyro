@@ -2,6 +2,8 @@
 name = "oxpy-backend-cranelift"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/Tushar-CodeSpace/oxpy"
 description = "Minimal Stage-2 Cranelift JIT lowering slice for Oxpy"
 
 [dependencies]

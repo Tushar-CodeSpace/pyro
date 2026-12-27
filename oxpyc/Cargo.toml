@@ -2,6 +2,8 @@
 name = "oxpyc"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/Tushar-CodeSpace/oxpy"
 description = "Stage-1 Oxpy (.py) static native compiler with zero external dependencies"
 
 [[bin]]
