@@ -4,6 +4,8 @@
 /pyro-rt/target/
 /pyro-backend-cranelift/target/
 /build/
+/dist/
+*.deb
 *.rs.gen
 *.oxp.rs
 *.oxp.bin

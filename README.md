@@ -26,6 +26,19 @@ docs/                   Beginner-first guides, diagnostics reference, and archit
 
 ## Install and Build
 
+### One-Command Install (Recommended)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tushar-CodeSpace/pyro/main/install.sh | bash
+```
+
+This single command installs or upgrades both `pyro` and `pyro-interp` automatically:
+
+- On Debian/Ubuntu, it uses the signed `apt` repository when published (so future updates work with `sudo apt update && sudo apt upgrade pyro`), falling back to the latest GitHub Release `.deb`.
+- Otherwise (or with `PYRO_FROM_SRC=1`), it clones/updates `~/.local/share/pyro`, builds release binaries, and symlinks them into `~/.local/bin`.
+
+### Manual Build from Source
+
 Requirements: Rust toolchain (edition 2024, `rustc` on `PATH`) and `python3` (for running benchmarks or dynamic scripts outside the static subset).
 
 ```bash
@@ -39,6 +52,27 @@ The Stage-1 compiler binary is emitted at `pyroc/target/release/pyro`, and the c
 pyro --version
 ./tools/pyro-interp/target/release/pyro-interp --version
 ```
+
+### Install and Upgrade with `apt` (Debian/Ubuntu)
+
+Build and install locally as a `.deb` package right away:
+
+```bash
+bash scripts/build-deb.sh
+bash scripts/install-apt.sh --local dist/pyro_*.deb
+```
+
+Once the `gh-pages` APT repository is published (via `.github/workflows/apt-release.yml` with `APT_GPG_PRIVATE_KEY` configured), users can install and upgrade with standard `apt`:
+
+```bash
+# One-time setup and install
+bash scripts/install-apt.sh
+
+# Update and upgrade later
+sudo apt update && sudo apt upgrade pyro
+```
+
+Note: `.deb` packages declare `Depends: libc6` and `Recommends: rustc` so `rustup` users do not get forced onto a separate distro `rustc`. Install Rust via `rustup` or `sudo apt install rustc` to compile `.py` files with `pyro`.
 
 ## Quick Start
 
@@ -88,6 +122,7 @@ Measured with `python3 benchmarks/run_benchmarks.py` (3 warmup runs, 20 measured
 ## Documentation
 
 - [Getting Started](docs/getting-started.md) - First executable, multi-file packages, and `--compat` / `--fallback` walkthrough.
+- [APT & `.deb` Packaging](docs/apt-packaging.md) - Installing, updating, upgrading with `sudo apt`, and maintainer APT repo setup.
 - [Language Guide](docs/language-guide.md) - Supported `.py` subset, type rules, `len()` and `dict` semantics, math shims, and known divergences.
 - [Diagnostics Reference](docs/diagnostics.md) - Actionable explanations for `PAR010`, `RES001`-`RES013`, and `VER001`-`VER006`.
 - [Architecture](docs/architecture.md) - Overview of `pyroc`, `pyro-rt`, `pyro-backend-cranelift`, `tools/pyro-interp`, and `.pyro-cache/` v2.

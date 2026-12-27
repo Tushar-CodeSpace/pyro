@@ -2,7 +2,35 @@
 
 This guide walks through building your first standalone executable, compiling a multi-file package, and inspecting incompatible code with `--compat`.
 
-## 1. Build the Compiler
+## 1. Install or Build the Compiler
+
+### One-Command Install (Recommended)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tushar-CodeSpace/pyro/main/install.sh | bash
+```
+
+Uses the signed `apt` repository on Debian/Ubuntu when published, falls back to the latest GitHub Release `.deb`, or builds from source into `~/.local/bin` (set `PYRO_FROM_SRC=1` to force a source build).
+
+### Option A: Debian/Ubuntu `.deb` / `apt`
+
+Build and install locally as a `.deb`:
+
+```bash
+bash scripts/build-deb.sh
+bash scripts/install-apt.sh --local dist/pyro_*.deb
+```
+
+Once the signed `gh-pages` APT repository is enabled, install and upgrade with:
+
+```bash
+bash scripts/install-apt.sh
+sudo apt update && sudo apt upgrade pyro
+```
+
+See [APT & `.deb` Packaging](apt-packaging.md) for full details and maintainer setup.
+
+### Option B: Build from Source
 
 ```bash
 cargo build --manifest-path pyroc/Cargo.toml --release
